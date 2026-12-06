@@ -10,7 +10,7 @@ from datetime import datetime
 
 from scalp_it.cli_pair_detect import FrameErrorLog, _process_quote, _process_tick
 
-TS = datetime(2026, 12, 7, 9, 30, 0)
+TS = datetime(2026, 12, 7, 9, 30, 0)  # noqa: DTZ001 — KST naive, 프로젝트 표준
 
 
 class _Calls:
