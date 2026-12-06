@@ -31,15 +31,37 @@ _SUPPLY_COLUMNS = [
 ]
 
 
+#: libpq 접속 옵션 기본값 — DSN 이 같은 키를 이미 주면 DSN 쪽을 따른다.
+#: 라이브 수집기(realtime/collector.py)는 접속·재접속·insert 를 asyncio 이벤트 루프에서 동기로 부른다.
+#: 타임아웃이 없으면 PRIMARY 전환·호스트 불통 때 connect 가 커널 SYN 재시도(~127초) 동안, 반쯤 열린
+#: 소켓 위 insert 는 TCP 재전송 한도(수~15분) 동안 루프를 막아 틱 수신·PING 응답이 멈춘다(audit A-06·P2).
+#: statement_timeout 은 여기 두지 않는다 — 이 함수는 무거운 연구 스크립트도 쓴다.
+_PG_CONNECT_DEFAULTS: dict[str, int] = {
+    "connect_timeout": 5,
+    "keepalives": 1,
+    "keepalives_idle": 10,
+    "keepalives_interval": 5,
+    "keepalives_count": 3,
+}
+
+
+def _pg_connect_kwargs(target: str) -> dict[str, int]:
+    """DSN 에 없는 접속 옵션만 돌려준다(psycopg2 는 kwargs 가 DSN 값을 덮어쓴다)."""
+    return {k: v for k, v in _PG_CONNECT_DEFAULTS.items() if f"{k}=" not in target}
+
+
 def connect(dsn: str | None = None) -> Any:
-    """DSN 또는 ``KR_QUANT_DB`` 로 접속한다. postgres 면 psycopg2, 아니면 sqlite."""
+    """DSN 또는 ``KR_QUANT_DB`` 로 접속한다. postgres 면 psycopg2, 아니면 sqlite.
+
+    postgres 면 ``connect_timeout``·TCP keepalive 를 기본으로 붙인다(:data:`_PG_CONNECT_DEFAULTS`).
+    """
     target = dsn or os.environ.get("KR_QUANT_DB")
     if not target:
         raise ValueError("DSN 이 없다. 인자로 넘기거나 KR_QUANT_DB 를 설정하라.")
     if target.startswith(_PG_PREFIXES):
         import psycopg2  # 지연 임포트 — sqlite 전용 사용자는 설치할 필요가 없다
 
-        return psycopg2.connect(target)
+        return psycopg2.connect(target, **_pg_connect_kwargs(target))
     return sqlite3.connect(target)
 
 

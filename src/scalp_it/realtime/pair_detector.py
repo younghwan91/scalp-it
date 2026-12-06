@@ -93,6 +93,7 @@ from typing import Any, Self
 
 from krx_quant_core.backtest.orderbook import liquidity_size_multiplier, roundtrip_bp
 from krx_quant_core.market.limits import limit_up_price
+from krx_quant_core.market.ticks import round_to_tick, shift_ticks
 
 from scalp_it.ticksize import tick_size, ticks_in
 
@@ -109,6 +110,7 @@ __all__ = [
     "LeaderEvent",
     "Pair",
     "PairDetector",
+    "entry_limit_price",
     "limit_up_price",
     "load_watchlist",
     "parse_pairs_arg",
@@ -173,6 +175,26 @@ class LeaderEvent(tuple):
 # krx-quant-core 로 옮겼다(식·``1e-9`` 보정까지 그대로). 백테스트 체결 시뮬레이션과
 # ``scripts/limitup_timing.py`` 가 같은 함수를 보게 하려는 것 — 이름은 여기서도 import
 # 되도록 재노출한다.
+
+
+def entry_limit_price(cur: float, ticks_up: int, limit: float | None) -> float:
+    """현재가 ``cur`` 에서 ``ticks_up`` 호가 위의 진입 지정가. 상한가 ``limit`` 로 자른다.
+
+    ``cur + n * tick_size(cur)`` 로 구하면 가격대 경계를 넘을 때 호가 격자를 벗어난다
+    (1,999 + 2틱 = 2,001 — 2,000원부터는 5원 단위라 낼 수 없는 가격). 상한가 직전에서는
+    상한가 위 가격이 나온다(방아쇠가 상한가 3호가 안에서 터지므로 흔하다). 그래서 한
+    칸씩 올리는 정본 :func:`krx_quant_core.market.ticks.shift_ticks` 를 쓰고, 상한가로
+    자른다. 상한가를 모르면(전일종가 미주입·불일치) 자르지 않는다. ``cur`` 가 이미 상한가
+    위라면 그 상한가가 틀린 것이므로 역시 자르지 않는다(현재가 아래로 사는 주문 방지).
+
+    ``cur`` 는 체결가라 원래 격자 위에 있지만, float 오차에 대비해 먼저 그 가격대
+    틱으로 내림해 맞춘다. 반환형은 실시간 경로에 맞춰 plain float 다.
+    """
+    base = round_to_tick(cur)
+    entry = float(shift_ticks(base, ticks_up))
+    if limit is not None and limit > 0 and cur <= limit < entry:
+        entry = float(limit)
+    return entry
 
 
 # --------------------------------------------------------------------- 데이터
@@ -1340,7 +1362,7 @@ class PairDetector:
         # 매도 최우선 잔량부터 즉시 체결되므로 사실상 시장가이되 상한이 있는 주문이다.
         entry = bid1
         if cfg.entry_ticks_up > 0:
-            entry = cur + cfg.entry_ticks_up * tick_size(cur)
+            entry = entry_limit_price(cur, cfg.entry_ticks_up, self.limit_up(fol))
         # 마지막 두 관문은 쿨다운을 이미 소비한 자리에 둔다. 가격대·호가 두께는 90초
         # 안에 크게 안 변해 어차피 다시 통과 못 하고, 그래야 서지 한 번에 배제 기록이
         # 수십 줄 쌓이지 않는다(알림과 같은 빈도로 한 줄).

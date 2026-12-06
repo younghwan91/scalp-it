@@ -446,6 +446,131 @@ def test_collector_replays_pending_spool_on_construction(conn, tmp_path):
     assert not (spool_dir / "ticks.jsonl").exists()
 
 
+# ----- 스풀 append-only · 잘린 꼬리 (audit P1·A-10) ------------------------------
+# 예전엔 매 flush 마다 버퍼 전체를 다시 썼다(O(T²), 비원자적). 이제는 새 꼬리만 append 하고,
+# 파일은 늘 "아직 안 들어간 행 전부, 중복 없이"를 담는다.
+
+
+class _DeadConnForSpool:
+    def cursor(self):
+        raise RuntimeError("server closed the connection unexpectedly")
+
+
+def _spool_tick(sec: int) -> dict:
+    from scalp_it.realtime.collector import SeqAssigner, parse_real_message
+
+    values = {**_tick_values(), "20": f"0900{sec:02d}"}
+    msg = {"trnm": "REAL", "data": [{"type": "0B", "item": "005930", "values": values}]}
+    ticks, _q, _v = parse_real_message(
+        msg, TDAY, SeqAssigner(), received_at=datetime(2026, 8, 24, 9, 0, sec))
+    return ticks[0]
+
+
+def _spool_lines(path):
+    return [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+
+
+def _spool_collector(spool_dir, conn=None, logs=None):
+    return KiwoomRealtimeCollector(
+        "tok", ["005930"], conn=conn, store=True, trade_date=TDAY,
+        log=(logs.append if logs is not None else (lambda m: None)), spool_dir=spool_dir,
+    )
+
+
+def test_spool_repeated_failures_do_not_duplicate_lines(tmp_path):
+    spool_dir = tmp_path / "spool"
+    c = _spool_collector(spool_dir, conn=_DeadConnForSpool())
+    c._dsn = None
+    c._tick_buf.append(_spool_tick(1))
+    c._flush()
+    c._flush()                       # 새 행 없이 또 실패 — 아무것도 덧붙이면 안 된다
+    c._tick_buf.append(_spool_tick(2))
+    c._flush()
+    c._flush()
+    rows = _spool_lines(spool_dir / "ticks.jsonl")
+    assert [r["ts"] for r in rows] == [str(r["ts"]) for r in c._tick_buf]
+    assert len(rows) == 2
+
+
+def test_spool_cleared_after_success_then_appends_only_new_rows(conn, tmp_path, monkeypatch):
+    """--dsn 없이 KR_QUANT_DB 로 재연결하는 경로 — 성공하면 파일·카운트가 비고, 다음 실패는 새 행만 쓴다."""
+    spool_dir = tmp_path / "spool"
+    monkeypatch.setenv("KR_QUANT_DB", str(tmp_path / "rt.db"))   # conn 픽스처와 같은 파일
+    c = _spool_collector(spool_dir, conn=_DeadConnForSpool())
+    c._tick_buf.extend([_spool_tick(1), _spool_tick(2)])
+    c._flush()                       # 실패 → 스풀 2행, env DSN 으로 재연결
+    assert len(_spool_lines(spool_dir / "ticks.jsonl")) == 2
+    c._flush()                       # 재연결된 커넥션으로 성공
+    assert c.ticks_stored == 2
+    assert not (spool_dir / "ticks.jsonl").exists()
+    assert c._spooled["_tick_buf"] == 0
+
+    c._conn = _DeadConnForSpool()
+    monkeypatch.delenv("KR_QUANT_DB")
+    c._tick_buf.append(_spool_tick(3))
+    c._flush()
+    rows = _spool_lines(spool_dir / "ticks.jsonl")
+    assert len(rows) == 1 and rows[0]["ts"] == str(_spool_tick(3)["ts"])
+
+
+def test_spool_restart_restores_without_duplicating(conn, tmp_path):
+    """되살린 행은 버퍼에도 파일에도 있다 — 재시작 뒤 실패가 그것을 다시 붙이면 안 된다."""
+    spool_dir = tmp_path / "spool"
+    first = _spool_collector(spool_dir, conn=_DeadConnForSpool())
+    first._dsn = None
+    first._tick_buf.extend([_spool_tick(1), _spool_tick(2)])
+    first._flush()                   # 여기서 프로세스가 죽었다고 치자
+
+    second = _spool_collector(spool_dir, conn=_DeadConnForSpool())
+    second._dsn = None
+    assert len(second._tick_buf) == 2
+    second._tick_buf.append(_spool_tick(3))
+    second._flush()
+    second._flush()
+    assert len(_spool_lines(spool_dir / "ticks.jsonl")) == 3
+
+    second._conn = conn
+    second._flush()
+    assert count_ticks(conn) == 3
+    assert second.ticks_stored == 3
+    assert not (spool_dir / "ticks.jsonl").exists()
+
+
+def test_spool_truncated_tail_is_skipped_and_rest_restored(conn, tmp_path):
+    """쓰는 도중 죽어 마지막 줄이 잘려도 나머지는 살린다. 그 뒤 쓰기는 깨진 줄 뒤에 붙이지 않는다."""
+    spool_dir = tmp_path / "spool"
+    spool_dir.mkdir()
+    good = [json.dumps(_spool_tick(1), default=str), json.dumps(_spool_tick(2), default=str)]
+    (spool_dir / "ticks.jsonl").write_text("\n".join(good) + '\n{"code": "0059')
+
+    logs: list[str] = []
+    c = _spool_collector(spool_dir, conn=_DeadConnForSpool(), logs=logs)
+    c._dsn = None
+    assert len(c._tick_buf) == 2
+    assert any("깨진 줄 1개" in m for m in logs)
+
+    c._tick_buf.append(_spool_tick(3))
+    c._flush()
+    rows = _spool_lines(spool_dir / "ticks.jsonl")   # 모든 줄이 JSON 으로 읽혀야 한다
+    assert len(rows) == 3
+    assert not (spool_dir / "ticks.jsonl.tmp").exists()
+
+    c._conn = conn
+    c._flush()
+    assert count_ticks(conn) == 3
+    assert not (spool_dir / "ticks.jsonl").exists()
+
+
+def test_spool_write_is_not_a_full_rewrite_per_flush():
+    """정적 가드 — 매 flush 전체 재기록(write_text 미러)으로 되돌아가지 않게."""
+    import inspect
+
+    src = inspect.getsource(KiwoomRealtimeCollector._write_spool)
+    assert 'open("a"' in src
+    rew = inspect.getsource(KiwoomRealtimeCollector._rewrite_spool)
+    assert "os.replace" in rew
+
+
 # ----- 만쥬 §6 장중 돌발 재료 — 구독 종목 추가 --------------------------------
 
 def test_build_reg_message_supports_incremental_add():
@@ -720,6 +845,126 @@ def test_add_codes_without_live_socket_says_so():
     assert added == [] and rejected == ["000001"]
     assert c.rejected_codes == ["000001"]
     assert any("소켓" in m for m in logs)
+
+
+# ----- 정상 close · 비REAL 프레임 · PING 태스크 (audit A-03·A-04·A-14·A-15) ----------
+
+
+class _ClosingWS(_FakeWS):
+    """서버가 정상 close(1000) 한 소켓 — `async for` 가 예외 없이 끝나고 데몬을 멈추지 않는다."""
+
+    close_code = 1000
+    close_reason = "bye"
+
+    async def _gen(self):
+        for f in self._frames:
+            yield f
+
+
+def test_normal_server_close_is_a_logged_backed_off_reconnect():
+    """예전엔 정상 close 뒤 로그·백오프·집계 없이 즉시 재접속하는 tight loop 였다."""
+    import asyncio
+
+    logs: list[str] = []
+    sleeps: list[float] = []
+
+    async def _run():
+        collector = KiwoomRealtimeCollector("tok", ["005930"], store=False, trade_date=TDAY,
+                                            flush_interval=0.2, log=logs.append)
+        orig_sleep = collector._sleep_or_stop
+
+        async def rec_sleep(seconds):
+            sleeps.append(seconds)
+            await orig_sleep(min(seconds, 0.05))
+
+        collector._sleep_or_stop = rec_sleep
+        handshake = [json.dumps({"trnm": "LOGIN", "return_code": 0}),
+                     json.dumps({"trnm": "REG", "return_code": 0})]
+        first = _ClosingWS(handshake, [], collector)
+        second = _FakeWS(list(handshake), [], collector)   # 프레임 소진 후 stop
+        sockets = [first, second]
+        live_at_reconnect = []
+
+        async def fake_connect():
+            if sockets[0] is not first:
+                live_at_reconnect.append(dict(collector._live_ws))
+            return sockets.pop(0)
+
+        collector._connect = fake_connect
+        await collector.run(duration=5.0)
+        assert not sockets, "정상 close 뒤 재접속하지 않았다"
+        assert live_at_reconnect == [{}], "끊긴 뒤에도 죽은 소켓이 _live_ws 에 남았다"
+        return collector
+
+    collector = asyncio.run(_run())
+    assert collector.reconnects == 1
+    assert any("닫음" in m and "1000" in m for m in logs), logs
+    assert 1.0 in sleeps, f"백오프 없이 재접속했다: {sleeps}"
+
+
+def test_system_frame_is_logged():
+    logs: list[str] = []
+    c = KiwoomRealtimeCollector("tok", [], store=False, log=logs.append)
+    c._handle_raw(None, json.dumps({"trnm": "SYSTEM", "code": "R10001",
+                                    "message": "동일 App key 접속, 기존 세션 종료"}))
+    assert any("[SYSTEM]" in m and "R10001" in m for m in logs)
+    assert c.frames_seen == 0
+
+
+def test_intraday_reg_rejection_is_logged_and_counted():
+    """장중 REG 응답의 return_code≠0 을 버리지 않는다. 응답만으로 배치를 짝지을 수 없어 구독 목록은 그대로."""
+    import asyncio
+
+    logs: list[str] = []
+    c = KiwoomRealtimeCollector("tok", ["000001"], store=False, log=logs.append)
+    ws = _FakeWS([], [], c)
+    c._live_ws["1"] = (ws, ["000001"])
+    ok, _rej = asyncio.run(c.add_codes(["000002"]))
+    assert ok == ["000002"]
+
+    c._handle_raw(ws, json.dumps({"trnm": "REG", "return_code": 0, "return_msg": ""}))
+    assert c.reg_rejections == 0
+
+    c._handle_raw(ws, json.dumps({"trnm": "REG", "return_code": 1, "return_msg": "등록 한도 초과"}))
+    assert c.reg_rejections == 1
+    alert = [m for m in logs if "거절 rc=1" in m]
+    assert alert and "000002" in alert[0] and "등록 한도 초과" in alert[0]
+
+    c._handle_raw(ws, json.dumps({"trnm": "REMOVE", "return_code": "105", "return_msg": "x"}))
+    assert c.reg_rejections == 2
+
+
+def test_failed_intraday_send_is_recorded_as_rejected():
+    import asyncio
+
+    class _BrokenWS(_FakeWS):
+        async def send(self, data):
+            raise ConnectionError("socket closed")
+
+    c = KiwoomRealtimeCollector("tok", ["000001"], store=False, log=lambda m: None)
+    ws = _BrokenWS([], [], c)
+    c._live_ws["1"] = (ws, ["000001"])
+    added, rejected = asyncio.run(c.add_codes(["000001", "000002"]))
+    assert added == [] and rejected == ["000002"]   # 이미 구독 중인 000001 은 거절이 아니다
+    assert c.rejected_codes == ["000002"]
+    assert c._live_ws["1"][1] == ["000001"]
+
+
+def test_ping_reply_task_is_held_until_done():
+    import asyncio
+
+    async def _run():
+        c = KiwoomRealtimeCollector("tok", [], store=False, log=lambda m: None)
+        ws = _FakeWS([], [], c)
+        ping = json.dumps({"trnm": "PING"})
+        c._handle_raw(ws, ping)
+        assert len(c._bg_tasks) == 1, "PING 응답 태스크 참조를 들고 있지 않다"
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert ws.sent == [ping]
+        assert not c._bg_tasks
+
+    asyncio.run(_run())
 
 
 # ----- quote_events — 0D 수신 전부 + 초 안 틱·호가 선후 ---------------------------

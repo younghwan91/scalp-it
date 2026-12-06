@@ -19,7 +19,7 @@ Live order placement has been halted since 2026-09-16; only the dry-run detector
 </div>
 
 > [!NOTE]
-> Despite the repo name, it no longer targets swing trading—it **replicates a public individual trader's intraday scalping system**.
+> This repo **replicates a public individual trader's intraday scalping system**.
 > The October 2026 pre-registered research program was **officially concluded with all forward tests rejected** (failing to clear retail round-trip costs).
 > Current verdicts and decisions are recorded in [`docs/TRADING_CRITERIA.md`](docs/TRADING_CRITERIA.md).
 
@@ -55,10 +55,11 @@ Running live collection and database scripts requires the following environment:
 
 - **Kiwoom Securities account & API keys**: Obtain App key/secret and access them via sibling repo [kiwoom-client](https://github.com/younghwan91/kiwoom-client).
 - **Sibling repo `quant-airflow`**: Clone it in the same parent directory. `KR_QUANT_DB`, `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET`, and `DART_API_KEY` are loaded from its `.env` (never stored in this repo).
-- **Held-stock blocklist**: The `--confirm-real` path rejects startup if `SCALP_HELD_STOCK_CODES` (comma-separated ticker codes held in the account) is empty (fail-closed).
+- **Held-stock blocklist** (kept outside the repo in `~/.config/scalp-it/held.env`): the order client refuses to start if `SCALP_HELD_STOCK_CODES` (comma-separated ticker codes held in the account) is empty (fail-closed).
 
 ```bash
-export $(grep -v '^#' ../quant-airflow/.env | xargs)                   # KR_QUANT_DB + KIWOOM_APP_*
+uv sync --all-extras                                  # pg (psycopg2), features (numba), dev
+set -a; . ../quant-airflow/.env; set +a               # KR_QUANT_DB + KIWOOM_APP_* (never echo the values)
 ```
 
 **Intraday real-time** — The commands below hit the live API and write to the live DB. Since cron already runs them, only run manually when avoiding duplicate App key sessions.
@@ -83,13 +84,15 @@ python3 scripts/pair_daily_summary.py                        # Daily pair dry-ru
 - **Live orders halted**: Live order placement has been stopped since the night of 2026-09-16. Only between 2026-08-27 and 2026-09-16 were 1-share live orders placed via `--confirm-real`; currently 0 orders are sent.
 - **One WebSocket session per App key**: The pair detector also collects ticks/orderbooks; launching `scalp-tick-collect` simultaneously kicks the active session and drops data.
 - **DB dependency**: Ticks and orderbooks cannot be backfilled retroactively. If TimescaleDB PRIMARY (`KR_QUANT_DB`) goes down during market hours, that day's data is permanently lost ([details](docs/guide.en.md#db-dependency-caution)).
-- **Discipline & costs**: Pre-register, measure once, and record outcomes as-is. Inspect median, win rate, payoff ratio, quantiles, and year-by-year breakdowns together, and deduct 2026 round-trip costs (34 bp) first. Never commit data files.
+- **Discipline & costs**: Pre-register, measure once, and record outcomes as-is. Inspect median, payoff ratio, expectancy, quantiles, and year-by-year breakdowns together, and deduct list-price round-trip costs first ([cost wall](docs/research/manju/99-where-we-stand.md)). Never commit data files.
 
 ## Documentation
 
 | Doc | Description |
 |---|---|
-| [`docs/guide.en.md`](docs/guide.en.md) | Architecture, weekday cron operations, DB dependency, `krx-quant-core` symbol mapping |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Data flow, cron timeline, module map, external API/DB/env-var specs (Korean) |
+| [`AUDIT_MASTER.md`](AUDIT_MASTER.md) | Static code audit and prioritised patch roadmap (Korean) |
+| [`docs/guide.en.md`](docs/guide.en.md) | DB dependency, `krx-quant-core` symbol mapping (ops tables are outdated; see ARCHITECTURE.md) |
 | [`docs/TRADING_CRITERIA.md`](docs/TRADING_CRITERIA.md) | **Start here** — Chronological decisions and current verdict status |
 | [`docs/PROMOTION_CHECKLIST.md`](docs/PROMOTION_CHECKLIST.md) | 11 gates required before resuming live orders |
 | [`docs/PAIR_TRADING_RUNBOOK.md`](docs/PAIR_TRADING_RUNBOOK.md) | Pair live-trading runbook — dry-run → live order procedure, safeguards |

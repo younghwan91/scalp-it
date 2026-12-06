@@ -72,9 +72,9 @@ from scalp_it.intraday.store import connect
 from scalp_it.market_regime import evaluate_gate, previous_session
 from scalp_it.realtime.alerts import AlertBus
 from scalp_it.realtime.collector import quote_levels
-from scalp_it.realtime.pair_detector import PairDetector
+from scalp_it.realtime.pair_detector import PairDetector, entry_limit_price
 from scalp_it.realtime.risk_guard import RiskGuard
-from scalp_it.ticksize import tick_size, ticks_in
+from scalp_it.ticksize import ticks_in
 
 ROOT = Path(__file__).resolve().parent.parent
 LIVE_SH = ROOT / "scripts" / "pair_detect_daily.sh"
@@ -224,7 +224,9 @@ class RecordingGuard(RiskGuard):
         pick = self.null_pick(alert)
         if pick is not None:
             code, px = pick
-            entry = px + self.live_cfg.entry_ticks_up * tick_size(px)
+            limit = self.detector.limit_up(code) if self.detector else None
+            entry = (entry_limit_price(px, self.live_cfg.entry_ticks_up, limit)
+                     if self.live_cfg.entry_ticks_up > 0 else px)
             na = replace(alert, follower=code, follower_name="", price=px, bid1=px, entry=entry,
                          stop_loss=(round(entry * (1 + sl), 4) if sl is not None else None),
                          disaster_line=(round(entry * (1 + self.live_cfg.disaster_line), 4)
