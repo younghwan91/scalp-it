@@ -790,8 +790,8 @@ def test_dual_key_run_propagates_exception_from_either_side():
 
     a, b = _Boom(), _FakeSubCollector()
     with pytest.raises(RuntimeError, match="소켓 죽음"):
-        asyncio.run(DualKeyCollector(a, b).run())
-    assert b.ran_with is None or True  # b 도 gather 로 같이 돌았다(예외는 나중에 raise)
+        asyncio.run(DualKeyCollector(a, b).run(duration=5))
+    assert b.ran_with == 5  # b 도 gather 로 같이 돌았다(예외는 나중에 raise)
 
 
 # ------------------------------------------ 빈 목록으로 시작하는 커넥션(듀얼키 B)
