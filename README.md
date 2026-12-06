@@ -59,7 +59,7 @@ uv run pytest -q                            # 단위 테스트
 - **실주문 차단 목록**: `--confirm-real` 경로는 계좌 보유 종목 코드(`SCALP_HELD_STOCK_CODES`, 쉼표 구분)가 비어 있으면 주문을 거부합니다(fail-closed).
 
 ```bash
-set -a; . ../quant-airflow/.env; set +a                              # KR_QUANT_DB + KIWOOM_APP_*
+export $(grep -v '^#' ../quant-airflow/.env | xargs)                   # KR_QUANT_DB + KIWOOM_APP_*
 ```
 
 **장중 실시간** — 아래 명령은 실 API를 호출하고 라이브 DB에 씁니다. cron이 이미 실행하므로 수동 실행은 App key 세션 충돌이 없을 때만 사용합니다.

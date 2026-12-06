@@ -58,7 +58,7 @@ Running live collection and database scripts requires the following environment:
 - **Held-stock blocklist**: The `--confirm-real` path rejects startup if `SCALP_HELD_STOCK_CODES` (comma-separated ticker codes held in the account) is empty (fail-closed).
 
 ```bash
-set -a; . ../quant-airflow/.env; set +a                              # KR_QUANT_DB + KIWOOM_APP_*
+export $(grep -v '^#' ../quant-airflow/.env | xargs)                   # KR_QUANT_DB + KIWOOM_APP_*
 ```
 
 **Intraday real-time** — The commands below hit the live API and write to the live DB. Since cron already runs them, only run manually when avoiding duplicate App key sessions.
