@@ -953,6 +953,7 @@ async def _watch_collect_fill(
     collector: Any, detector: PairDetector, bus: AlertBus, args: argparse.Namespace,
     conn: Any = None, movers: list[str] | None = None,
     guard: RiskGuard | None = None, taken: dict[str, float] | None = None,
+    *, close_conn: bool = False,
 ) -> None:
     """감지기가 안 쓰는 등록 자리를 **수집 전용**으로 채운다.
 
@@ -988,6 +989,15 @@ async def _watch_collect_fill(
     except Exception as exc:  # noqa: BLE001 — 수집 채움 실패로 매매를 죽이지 않는다
         bus.notice(f"[수집채움] 후보 조회 실패 → 비활성: {exc}")
         return
+    finally:
+        # 읽기 트랜잭션을 바로 끝낸다(#25 리뷰). psycopg2 는 SELECT 에도 트랜잭션을 열어서, 안 끝내면 세션이
+        # 장 끝까지 "idle in transaction" 으로 남아 vacuum 을 막고 daily_bars 에 락을 쥔다. 이 커넥션은 시작할
+        # 때 이 조회 한 번만 쓰므로 `close_conn`(run_live 의 전용 커넥션)이면 바로 닫는다.
+        with contextlib.suppress(Exception):
+            conn.commit()
+        if close_conn:
+            with contextlib.suppress(Exception):
+                conn.close()
     if not pool:
         bus.notice("[수집채움] 후보 0종목 → 비활성")
         return
@@ -1639,11 +1649,20 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
 
     conn = None
     conn2 = None
+    fill_conn = None
     if store:
         conn = connect(_resolve_dsn(args.dsn))
         init_realtime_tables(conn)
         if dual_key:
             conn2 = connect(_resolve_dsn(args.dsn))
+    if store and args.collect_fill_interval > 0:
+        # 수집채움 후보 조회는 자기 커넥션으로 한다(#25). `conn` 은 수집기의 DB 스레드가 flush 에 쓰는데,
+        # 같은 psycopg2 커넥션을 루프 스레드에서 동시에 쓰면 안 된다(스레드 안전하지 않다).
+        # 붙지 못하면 수집채움만 꺼진다("DB 연결 없음 → 비활성") — 매매·수집은 그대로.
+        try:
+            fill_conn = connect(_resolve_dsn(args.dsn))
+        except Exception as exc:  # noqa: BLE001
+            print(f"# [수집채움] 전용 DB 연결 실패 — 수집채움 끔: {exc}", file=sys.stderr)
 
     # 정원은 type 개수로 정해진다(등록 100 ÷ type 수) — 0B·0D 면 50, 1h 까지면 33.
     cap = codes_per_connection(types)
@@ -1746,8 +1765,8 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
             # 매매가 안 쓰는 자리로 틱을 쌓는다. 감지기에 등록하지 않으므로
             # 신호·주문 경로에는 한 줄도 안 닿는다(tests/test_collect_fill.py).
             watchers.append(asyncio.create_task(
-                _watch_collect_fill(collector, detector, bus, args, conn, movers,
-                                    guard, collect_taken)))
+                _watch_collect_fill(collector, detector, bus, args, fill_conn, movers,
+                                    guard, collect_taken, close_conn=True)))
         watcher = None
         if args.breaking_interval > 0:
             # 만쥬 §6 — 장중 돌발 재료. 수집과 나란히 돌고, 죽어도 수집은 계속된다.
@@ -1769,6 +1788,9 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
             conn.close()
         if conn2 is not None:
             conn2.close()
+        if fill_conn is not None:
+            with contextlib.suppress(Exception):
+                fill_conn.close()
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
         print(executor.summary(), file=sys.stderr, flush=True)
