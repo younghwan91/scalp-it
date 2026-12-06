@@ -451,8 +451,16 @@ class OrderExecutor:
                 )
                 pos.pyramid_next += 1
                 return
+        # live: 이 포지션은 이 실행기가 오늘 연 것이다 — 그 종목 하나만 보유 차단 예외를
+        # 청한다(#27). 계좌 수량이 pos.qty 와 정확히 같아야 통과한다(어댑터가 판정).
+        # dry-run 은 계좌에 실보유가 없으므로 예전 경로 그대로 둔다.
         try:
-            result = self._client.buy_limit(pos.code, add_qty, add_price, live=self._live, ref_price=price)
+            if self._live:
+                result = self._client.buy_limit(pos.code, add_qty, add_price, live=True,
+                                                ref_price=price, own_add_on_qty=pos.qty)
+            else:
+                result = self._client.buy_limit(pos.code, add_qty, add_price, live=False,
+                                                ref_price=price)
         except Exception as exc:  # noqa: BLE001 — N-2 와 동일 원칙: 매수 실패로 크래시 금지
             self._notice(
                 f"[주문][경보] 불타기 실패(예외) — {pos.name}({pos.code}) @ {add_price:,}: "

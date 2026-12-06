@@ -35,9 +35,12 @@ class HoldingsClient(FakeClient):
         self.holdings_calls = 0
         self.raise_holdings = False
         self._n = 0
+        self.own_add_on_qtys = []
 
-    def buy_limit(self, code, qty, price, *, live=False, ref_price=None, exchange="KRX"):
+    def buy_limit(self, code, qty, price, *, live=False, ref_price=None, exchange="KRX",
+                  own_add_on_qty=None):
         self.buys.append((code, qty, price, live))
+        self.own_add_on_qtys.append(own_add_on_qty)
         self._n += 1
         intent = OrderIntent(side="buy", code=code, qty=qty, price=price)
         return OrderResult(intent=intent, dry_run=not live, submitted=live, ord_no=f"B{self._n}",
@@ -124,3 +127,23 @@ def test_live_add_skipped_when_base_snapshot_fails():
     pos = ex.positions[0]
     assert len(c.buys) == 1                            # 추가매수 안 나감
     assert pos.add_pending_qty == 0 and pos.pyramid_next == 1
+
+
+def test_live_add_on_requests_own_position_exemption_with_current_qty():
+    """#27: live 추가매수만 '자기 포지션' 예외를 청하고, 그 포지션의 현재 수량을 넘긴다."""
+    c, ex, pos = _filled_position()
+    assert c.own_add_on_qtys == [None, 1]              # 진입 매수는 예외 없음, 추가매수는 1주
+    c.held = 2                                         # 1단계 체결
+    ex.on_tick(CODE, _t(3), 10300)
+    assert pos.qty == 2
+
+
+def test_dry_run_add_on_does_not_request_exemption():
+    """#27: dry-run 은 계좌 실보유가 없으니 예전 경로 그대로(예외 인자 없음)."""
+    c = HoldingsClient()
+    ex = OrderExecutor(c, qty=1, live=False, pyramid_arms=(0.03,), pyramid_add_qty=1)
+    ex.on_signal(_alert(ts=T0, entry=10000, tp=11000, sl=9000))
+    ex.on_tick(CODE, _t(1), 9999)                      # 관통 → 진입 체결(dry 근사)
+    assert ex.positions[0].status == "filled"
+    ex.on_tick(CODE, _t(2), 10300)
+    assert len(c.buys) == 2 and c.own_add_on_qtys == [None, None]
