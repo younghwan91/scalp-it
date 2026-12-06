@@ -33,6 +33,7 @@ import inspect
 import signal
 import sys
 import time
+import traceback
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime
 from datetime import time as dtime
@@ -1467,6 +1468,91 @@ def _secondary_token(client_cls: Any, key2: str, secret2: str) -> str | None:
         return None
 
 
+#: 같은 (단계, 종목, 예외형) 오류의 traceback 을 그대로 찍는 횟수. 그 뒤로는 누적 횟수만
+#: 10·100·1000…번째에 한 줄씩 남긴다 — 고질 버그가 틱마다 traceback 으로 로그를 덮지 않게.
+FRAME_ERROR_TRACEBACK_LIMIT = 3
+
+
+class FrameErrorLog:
+    """``on_frame`` 단계별 예외 기록기(감사 A-08).
+
+    예외 문자열만 찍으면 어디서 났는지 알 수 없다. 그렇다고 틱마다 traceback 을 찍으면
+    고질 버그 하나가 로그를 덮는다. 키 ``(단계, 종목, 예외형)`` 마다 처음
+    ``limit`` 번은 traceback 까지, 그 뒤는 10의 거듭제곱 번째에 누적 횟수만 남긴다.
+    """
+
+    def __init__(self, limit: int = FRAME_ERROR_TRACEBACK_LIMIT) -> None:
+        self.limit = limit
+        self.counts: dict[tuple[str, str, str], int] = {}
+
+    def record(self, stage: str, code: str, exc: BaseException) -> None:
+        kind = type(exc).__name__
+        key = (stage, code, kind)
+        n = self.counts.get(key, 0) + 1
+        self.counts[key] = n
+        label = f"[감지][경보] {stage} 예외({code or '-'}) {kind}: {exc}"
+        if n <= self.limit:
+            suffix = (f" — 같은 예외는 이후 누적 횟수만 기록(traceback {self.limit}회 한도)"
+                      if n == self.limit else "")
+            print(f"{label} — 소켓 루프 계속{suffix}", file=sys.stderr, flush=True)
+            traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+            sys.stderr.flush()
+        elif n >= 10 and 10 ** (len(str(n)) - 1) == n:
+            print(f"{label} — 누적 {n}회(traceback 생략)", file=sys.stderr, flush=True)
+
+
+def _guarded_call(errors: FrameErrorLog, stage: str, code: str,
+                  fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """``fn`` 을 부르고 예외는 ``errors`` 에 남긴 뒤 ``None`` — 한 부품의 예외가 나머지를 막지 않게."""
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 — 한 단계 오류로 같은 틱·프레임의 다른 단계가 밀리지 않게
+        errors.record(stage, code, exc)
+        return None
+
+
+def _process_quote(q: Mapping[str, Any], *, detector: PairDetector, quote_levels: Any,
+                   errors: FrameErrorLog) -> None:
+    """호가 한 건 → 감지기 bid1·호가창 갱신. 예외는 이 호가만 버린다."""
+    code_s = str(q.get("code"))
+
+    def _apply() -> None:
+        bids, asks = quote_levels(q)
+        detector.on_quote(code_s, q["ts"], q.get("bid1"), bids=bids, asks=asks)
+
+    _guarded_call(errors, "호가", code_s, _apply)
+
+
+def _process_tick(t: Mapping[str, Any], *, detector: PairDetector, guard: RiskGuard | None,
+                  executor: OrderExecutor | None, bus: AlertBus,
+                  poslog: PositionLogSink | None, errors: FrameErrorLog) -> None:
+    """체결 한 건 → 가드 → 실행기 → 감지기(알림) → 대장전이·필터·가격이상 배출.
+
+    순서는 예전 프레임 루프 그대로다. 단계마다 예외를 따로 잡는다 — 감지기가 종목 X 에서
+    터져도 같은 틱의 배출과, 같은 프레임 뒤쪽 종목 Y(보유 포지션)의 가드·실행기
+    손절·청산 판정은 그대로 돈다(감사 A-08).
+    """
+    if t.get("price") is None:
+        return
+    try:
+        code_s, ts_t, px_t = str(t["code"]), t["ts"], float(t["price"])
+    except Exception as exc:  # noqa: BLE001 — 깨진 틱 하나만 버린다
+        errors.record("틱해석", str(t.get("code", "")), exc)
+        return
+    if guard is not None:             # 가드: 체결·MAE·청산 리허설
+        _guarded_call(errors, "가드", code_s, guard.on_tick, code_s, ts_t, px_t)
+    if executor is not None:          # 실행기: 체결·미체결취소·청산
+        _guarded_call(errors, "실행기", code_s, executor.on_tick, code_s, ts_t, px_t)
+    alerts = _guarded_call(errors, "감지기", code_s, detector.on_tick, code_s, ts_t, px_t,
+                           bid1=t.get("best_bid"), volume=t.get("volume"),
+                           side=t.get("side"))
+    for alert in alerts or ():
+        _guarded_call(errors, "알림", code_s, _emit_guarded, alert, bus, guard, poslog, executor)
+    _guarded_call(errors, "대장전이", code_s, _drain_leader_events, detector, guard, executor)
+    _guarded_call(errors, "필터배출", code_s, _drain_filtered, detector, bus)
+    _guarded_call(errors, "가격이상배출", code_s, _drain_price_anomalies, detector, bus)
+
+
 def run_live(args: argparse.Namespace, detector: PairDetector,
              guard: RiskGuard | None, executor: OrderExecutor | None = None) -> int:
     """소켓 직결 모드(실전 주경로) — 수집 데몬과 한 프로세스로, 틱 도착 즉시 판정.
@@ -1572,41 +1658,33 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     tiger_shadow, tiger_codes = _build_tiger_shadow(args, trade_date)
     rl_shadow, rl_codes = _build_rl_shadow(args, trade_date)
 
+    frame_errors = FrameErrorLog()
+
     def on_frame(msg: dict) -> None:
         # N-2: 한 프레임 처리 중 어떤 예외도 소켓 루프(다른 실포지션 관리)를 죽이지
-        # 못하게 감싼다. 주문 거부는 실행기 내부에서 이미 포획하지만, 파싱·판정 등
-        # 어느 단계의 예외든 방어한다.
+        # 못하게 감싼다. A-08: 예외 범위는 단계·틱 단위로 좁힌다 — 한 틱·한 부품의
+        # 예외가 같은 프레임 뒤쪽 틱의 가드·실행기(보유 포지션 청산)를 건너뛰게 하지 않는다.
         try:
             now = datetime.now()  # noqa: DTZ005 — KST naive
             ticks, quotes, _vis = parse_real_message(msg, trade_date, seq, received_at=now)
-            if etf_shadow is not None:
-                _feed_etf_shadow(etf_shadow, ticks, quotes)
-            if tiger_shadow is not None:
-                _feed_tiger_shadow(tiger_shadow, tiger_codes, ticks, quotes)
-            if rl_shadow is not None:
-                _feed_rl_shadow(rl_shadow, rl_codes, ticks, quotes)
-            for q in quotes:                      # 호가로 bid1 우선 갱신
-                bids, asks = quote_levels(q)
-                detector.on_quote(str(q["code"]), q["ts"], q.get("bid1"),
-                                  bids=bids, asks=asks)
-            for t in ticks:                       # 체결로 서지·매칭 판정
-                if t.get("price") is None:
-                    continue
-                code_s, ts_t, px_t = str(t["code"]), t["ts"], float(t["price"])
-                if guard is not None:             # 가드: 체결·MAE·청산 리허설
-                    guard.on_tick(code_s, ts_t, px_t)
-                if executor is not None:          # 실행기: 체결·미체결취소·청산
-                    executor.on_tick(code_s, ts_t, px_t)
-                for alert in detector.on_tick(code_s, ts_t, px_t,
-                                              bid1=t.get("best_bid"), volume=t.get("volume"),
-                                              side=t.get("side")):
-                    _emit_guarded(alert, bus, guard, poslog, executor)
-                _drain_leader_events(detector, guard, executor)
-                _drain_filtered(detector, bus)
-                _drain_price_anomalies(detector, bus)
         except Exception as exc:  # noqa: BLE001 — 프레임 오류로 소켓 감지 죽지 않게
-            print(f"[감지][경보] 프레임 처리 중 예외 — 소켓 루프 계속: {exc}",
-                  file=sys.stderr, flush=True)
+            frame_errors.record("파싱", "", exc)
+            return
+        if etf_shadow is not None:
+            _guarded_call(frame_errors, "ETF그림자", "", _feed_etf_shadow,
+                          etf_shadow, ticks, quotes)
+        if tiger_shadow is not None:
+            _guarded_call(frame_errors, "TIGER그림자", "", _feed_tiger_shadow,
+                          tiger_shadow, tiger_codes, ticks, quotes)
+        if rl_shadow is not None:
+            _guarded_call(frame_errors, "RL그림자", "", _feed_rl_shadow,
+                          rl_shadow, rl_codes, ticks, quotes)
+        for q in quotes:                      # 호가로 bid1 우선 갱신
+            _process_quote(q, detector=detector, quote_levels=quote_levels,
+                           errors=frame_errors)
+        for t in ticks:                       # 체결로 서지·매칭 판정
+            _process_tick(t, detector=detector, guard=guard, executor=executor, bus=bus,
+                          poslog=poslog, errors=frame_errors)
 
     spool_base = args.spool_dir or None
     collector_a = KiwoomRealtimeCollector(
