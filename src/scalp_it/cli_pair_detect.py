@@ -1549,11 +1549,20 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
 
     conn = None
     conn2 = None
+    fill_conn = None
     if store:
         conn = connect(_resolve_dsn(args.dsn))
         init_realtime_tables(conn)
         if dual_key:
             conn2 = connect(_resolve_dsn(args.dsn))
+    if store and args.collect_fill_interval > 0:
+        # 수집채움 후보 조회는 자기 커넥션으로 한다(#25). `conn` 은 수집기의 DB 스레드가 flush 에 쓰는데,
+        # 같은 psycopg2 커넥션을 루프 스레드에서 동시에 쓰면 안 된다(스레드 안전하지 않다).
+        # 붙지 못하면 수집채움만 꺼진다("DB 연결 없음 → 비활성") — 매매·수집은 그대로.
+        try:
+            fill_conn = connect(_resolve_dsn(args.dsn))
+        except Exception as exc:  # noqa: BLE001
+            print(f"# [수집채움] 전용 DB 연결 실패 — 수집채움 끔: {exc}", file=sys.stderr)
 
     # 정원은 type 개수로 정해진다(등록 100 ÷ type 수) — 0B·0D 면 50, 1h 까지면 33.
     cap = codes_per_connection(types)
@@ -1664,7 +1673,7 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
             # 매매가 안 쓰는 자리로 틱을 쌓는다. 감지기에 등록하지 않으므로
             # 신호·주문 경로에는 한 줄도 안 닿는다(tests/test_collect_fill.py).
             watchers.append(asyncio.create_task(
-                _watch_collect_fill(collector, detector, bus, args, conn, movers,
+                _watch_collect_fill(collector, detector, bus, args, fill_conn, movers,
                                     guard, collect_taken)))
         watcher = None
         if args.breaking_interval > 0:
@@ -1687,6 +1696,9 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
             conn.close()
         if conn2 is not None:
             conn2.close()
+        if fill_conn is not None:
+            with contextlib.suppress(Exception):
+                fill_conn.close()
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
         print(executor.summary(), file=sys.stderr, flush=True)
