@@ -116,7 +116,7 @@ def main(days: list[str] | None = None) -> int:
                       f"양(+) {b['frac_pos']:.1%} ({b['n']:,}건, 전체의 {b['share']:.1%})")
         out["horizons"][str(h)] = rec
     Path("data").mkdir(exist_ok=True)
-    Path("data/spread_edge95.json").write_text(json.dumps(out, indent=1))
+    Path("data/spread_edge95.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     print("\n→ data/spread_edge95.json")
     return 0
 

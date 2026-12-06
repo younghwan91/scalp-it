@@ -255,7 +255,7 @@ def main(days: list[str] | None = None) -> int:
             print(f"   체결폭발 상위1%({b['n']:,}초): 테이커 중앙 {b['taker_median']:+.1f}bp · "
                   f"메이커 중앙 {b['maker_median']:+.1f}bp")
     Path("data").mkdir(exist_ok=True)
-    Path("data/ceiling95.json").write_text(json.dumps(out, indent=1))
+    Path("data/ceiling95.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     print("\n→ data/ceiling95.json")
     return 0
 

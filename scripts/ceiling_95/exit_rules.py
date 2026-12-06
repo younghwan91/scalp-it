@@ -122,7 +122,7 @@ def main(days: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"[경고] 시행 원장 기록 실패: {exc}")
     Path("data").mkdir(exist_ok=True)
-    Path("data/exit_rules95.json").write_text(json.dumps({"cells": rows}, indent=1))
+    Path("data/exit_rules95.json").write_text(json.dumps({"cells": rows}, indent=1), encoding="utf-8")
     print("→ data/exit_rules95.json")
     return 0
 

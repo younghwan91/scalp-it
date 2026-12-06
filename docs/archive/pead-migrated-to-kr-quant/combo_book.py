@@ -211,7 +211,7 @@ def main() -> int:
     prices, yoy_panel, meta = load_frames(args.db)
     report = build_report(prices, yoy_panel, meta)
     if args.out:
-        with open(args.out, "w") as f:
+        with open(args.out, "w", encoding="utf-8") as f:
             f.write(report)
         print(f"저장: {args.out}")
     else:

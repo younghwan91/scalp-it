@@ -2079,7 +2079,7 @@ def _build_tiger_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any
         prev = None
         pq = Path(args.tiger_prevq)
         if pq.exists():
-            prev = float(json.loads(pq.read_text())["q99_dstr30"])
+            prev = float(json.loads(pq.read_text(encoding="utf-8"))["q99_dstr30"])
         conn = connect(_resolve_dsn(args.dsn))
         try:
             cur = conn.cursor()
