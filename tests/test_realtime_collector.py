@@ -847,6 +847,126 @@ def test_add_codes_without_live_socket_says_so():
     assert any("소켓" in m for m in logs)
 
 
+# ----- 정상 close · 비REAL 프레임 · PING 태스크 (audit A-03·A-04·A-14·A-15) ----------
+
+
+class _ClosingWS(_FakeWS):
+    """서버가 정상 close(1000) 한 소켓 — `async for` 가 예외 없이 끝나고 데몬을 멈추지 않는다."""
+
+    close_code = 1000
+    close_reason = "bye"
+
+    async def _gen(self):
+        for f in self._frames:
+            yield f
+
+
+def test_normal_server_close_is_a_logged_backed_off_reconnect():
+    """예전엔 정상 close 뒤 로그·백오프·집계 없이 즉시 재접속하는 tight loop 였다."""
+    import asyncio
+
+    logs: list[str] = []
+    sleeps: list[float] = []
+
+    async def _run():
+        collector = KiwoomRealtimeCollector("tok", ["005930"], store=False, trade_date=TDAY,
+                                            flush_interval=0.2, log=logs.append)
+        orig_sleep = collector._sleep_or_stop
+
+        async def rec_sleep(seconds):
+            sleeps.append(seconds)
+            await orig_sleep(min(seconds, 0.05))
+
+        collector._sleep_or_stop = rec_sleep
+        handshake = [json.dumps({"trnm": "LOGIN", "return_code": 0}),
+                     json.dumps({"trnm": "REG", "return_code": 0})]
+        first = _ClosingWS(handshake, [], collector)
+        second = _FakeWS(list(handshake), [], collector)   # 프레임 소진 후 stop
+        sockets = [first, second]
+        live_at_reconnect = []
+
+        async def fake_connect():
+            if sockets[0] is not first:
+                live_at_reconnect.append(dict(collector._live_ws))
+            return sockets.pop(0)
+
+        collector._connect = fake_connect
+        await collector.run(duration=5.0)
+        assert not sockets, "정상 close 뒤 재접속하지 않았다"
+        assert live_at_reconnect == [{}], "끊긴 뒤에도 죽은 소켓이 _live_ws 에 남았다"
+        return collector
+
+    collector = asyncio.run(_run())
+    assert collector.reconnects == 1
+    assert any("닫음" in m and "1000" in m for m in logs), logs
+    assert 1.0 in sleeps, f"백오프 없이 재접속했다: {sleeps}"
+
+
+def test_system_frame_is_logged():
+    logs: list[str] = []
+    c = KiwoomRealtimeCollector("tok", [], store=False, log=logs.append)
+    c._handle_raw(None, json.dumps({"trnm": "SYSTEM", "code": "R10001",
+                                    "message": "동일 App key 접속, 기존 세션 종료"}))
+    assert any("[SYSTEM]" in m and "R10001" in m for m in logs)
+    assert c.frames_seen == 0
+
+
+def test_intraday_reg_rejection_is_logged_and_counted():
+    """장중 REG 응답의 return_code≠0 을 버리지 않는다. 응답만으로 배치를 짝지을 수 없어 구독 목록은 그대로."""
+    import asyncio
+
+    logs: list[str] = []
+    c = KiwoomRealtimeCollector("tok", ["000001"], store=False, log=logs.append)
+    ws = _FakeWS([], [], c)
+    c._live_ws["1"] = (ws, ["000001"])
+    ok, _rej = asyncio.run(c.add_codes(["000002"]))
+    assert ok == ["000002"]
+
+    c._handle_raw(ws, json.dumps({"trnm": "REG", "return_code": 0, "return_msg": ""}))
+    assert c.reg_rejections == 0
+
+    c._handle_raw(ws, json.dumps({"trnm": "REG", "return_code": 1, "return_msg": "등록 한도 초과"}))
+    assert c.reg_rejections == 1
+    alert = [m for m in logs if "거절 rc=1" in m]
+    assert alert and "000002" in alert[0] and "등록 한도 초과" in alert[0]
+
+    c._handle_raw(ws, json.dumps({"trnm": "REMOVE", "return_code": "105", "return_msg": "x"}))
+    assert c.reg_rejections == 2
+
+
+def test_failed_intraday_send_is_recorded_as_rejected():
+    import asyncio
+
+    class _BrokenWS(_FakeWS):
+        async def send(self, data):
+            raise ConnectionError("socket closed")
+
+    c = KiwoomRealtimeCollector("tok", ["000001"], store=False, log=lambda m: None)
+    ws = _BrokenWS([], [], c)
+    c._live_ws["1"] = (ws, ["000001"])
+    added, rejected = asyncio.run(c.add_codes(["000001", "000002"]))
+    assert added == [] and rejected == ["000002"]   # 이미 구독 중인 000001 은 거절이 아니다
+    assert c.rejected_codes == ["000002"]
+    assert c._live_ws["1"][1] == ["000001"]
+
+
+def test_ping_reply_task_is_held_until_done():
+    import asyncio
+
+    async def _run():
+        c = KiwoomRealtimeCollector("tok", [], store=False, log=lambda m: None)
+        ws = _FakeWS([], [], c)
+        ping = json.dumps({"trnm": "PING"})
+        c._handle_raw(ws, ping)
+        assert len(c._bg_tasks) == 1, "PING 응답 태스크 참조를 들고 있지 않다"
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert ws.sent == [ping]
+        assert not c._bg_tasks
+
+    asyncio.run(_run())
+
+
 # ----- quote_events — 0D 수신 전부 + 초 안 틱·호가 선후 ---------------------------
 
 
