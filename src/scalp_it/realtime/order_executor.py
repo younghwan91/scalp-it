@@ -99,6 +99,7 @@ class LivePosition:
     add_ord_no: str | None = None
     add_price: int | None = None        # 접수한 추가매수 지정가
     add_deadline: datetime | None = None    # 이 시각까지 안 붙으면 취소
+    add_base_qty: int | None = None     # live: 추가매수 접수 직전 잔고 수량(체결 판정 기준)
 
 
 class OrderExecutor:
@@ -411,8 +412,7 @@ class OrderExecutor:
             return
         if pos.add_pending_qty > 0:
             add_due = pos.add_deadline is not None and ts >= pos.add_deadline
-            if self._is_buy_filled(pos.add_ord_no, float(pos.add_price or 0), pos.code, price,
-                                   force=add_due):
+            if self._check_add_fill(pos, price, force=add_due):
                 self._journal("buy", pos.code, pos.add_pending_qty, pos.add_price, ts, pos.add_ord_no)
                 pos.qty += pos.add_pending_qty
                 pos.pyramid_next += 1
@@ -420,22 +420,13 @@ class OrderExecutor:
                     f"[주문] 불타기 체결 — {pos.name}({pos.code}) +{pos.add_pending_qty}주 "
                     f"@ {pos.add_price:,} (누적 {pos.qty}주)"
                 )
-                pos.add_pending_qty = 0
-                pos.add_ord_no = None
-                pos.add_price = None
-                pos.add_deadline = None
+                self._reset_add(pos)
                 return
             if pos.add_deadline is not None and ts >= pos.add_deadline:
                 if self._try_cancel(
                     pos, "불타기미체결취소", ord_no=pos.add_ord_no, qty=pos.add_pending_qty
                 ):
-                    self._notice(
-                        f"[주문] 불타기미체결취소 — {pos.name}({pos.code}) {pos.add_pending_qty}주"
-                    )
-                    pos.add_pending_qty = 0
-                    pos.add_ord_no = None
-                    pos.add_price = None
-                    pos.add_deadline = None
+                    self._settle_add_cancel(pos, ts, "불타기미체결취소")
                     pos.pyramid_next += 1  # 이 단계는 건너뛴다 — 재시도 스톰 방지
                 # 취소 실패면 다음 틱 재시도(포지션 유지, add_pending_qty 그대로)
             return
@@ -446,6 +437,20 @@ class OrderExecutor:
             return
         add_qty = self._pyramid_add_qty
         add_price = round(price)
+        base_qty: int | None = None
+        if self._live:
+            # 이미 보유 중인 종목이라 '잔고에 있으면 체결'(is_filled)로는 추가매수 체결을
+            # 못 가른다 — 접수 직후 곧바로 체결로 읽힌다. 접수 **직전** 수량을 실조회로
+            # 떠 두고, 잔고가 그 + 추가수량에 닿아야 체결로 본다. 못 뜨면 판정 기준이
+            # 없으므로 이 단계를 건너뛴다(매 틱 재시도하면 조회 스톰).
+            base_qty = self._held_qty(pos.code, force=True)
+            if base_qty is None:
+                self._notice(
+                    f"[주문][경보] 불타기 보류 — {pos.name}({pos.code}): 접수 전 잔고조회 실패 "
+                    f"(체결 판정 기준 없음) · 이 단계 건너뜀"
+                )
+                pos.pyramid_next += 1
+                return
         try:
             result = self._client.buy_limit(pos.code, add_qty, add_price, live=self._live, ref_price=price)
         except Exception as exc:  # noqa: BLE001 — N-2 와 동일 원칙: 매수 실패로 크래시 금지
@@ -465,10 +470,88 @@ class OrderExecutor:
         pos.add_ord_no = result.ord_no
         pos.add_price = add_price
         pos.add_deadline = ts + timedelta(seconds=self._unfilled_timeout)
+        pos.add_base_qty = base_qty
         self._notice(
             f"[주문] 불타기 발동 — {pos.name}({pos.code}) +{add_qty}주 @ {add_price:,} "
             f"(수익률 {ret*100:.1f}%, {pos.pyramid_next + 1}/{len(self._pyramid_arms)}단계)"
         )
+
+    @staticmethod
+    def _reset_add(pos: LivePosition) -> None:
+        pos.add_pending_qty = 0
+        pos.add_ord_no = None
+        pos.add_price = None
+        pos.add_deadline = None
+        pos.add_base_qty = None
+
+    def _held_qty(self, code: str, *, force: bool = False) -> int | None:
+        """live 잔고에서 ``code`` 의 보유 수량. 조회 경로가 없거나 실패·이상 응답이면 None."""
+        holdings = getattr(self._client, "holdings", None)
+        if holdings is None:
+            return None
+        try:
+            rows = holdings(force=True) if force else holdings()
+            return sum(int(h.get("qty") or 0) for h in rows if h["code"] == code)
+        except Exception:  # noqa: BLE001 — 조회 실패를 수량으로 단정하지 않는다
+            return None
+
+    def _check_add_fill(self, pos: LivePosition, price: float, *, force: bool = False) -> bool:
+        """불타기 추가매수가 **전량** 체결됐는지.
+
+        live 에서 진입 매수용 :meth:`KiwoomOrderClient.is_filled` 를 쓰면 안 된다 — 그
+        메서드는 '잔고에 그 종목이 있으면 체결' 인데, 추가매수 시점엔 진입분을 이미 들고
+        있어 접수 즉시 체결로 읽힌다. 그래서 잔고 수량이 접수 직전 수량(``add_base_qty``)
+        + 추가수량에 **닿아야** 체결로 본다.
+
+        부분 체결(기준 < 잔고 < 기준+추가)은 여기서 '미체결'이다. 미체결취소 시각에
+        잔량을 취소하고, 취소가 성사되면 :meth:`_settle_add_cancel` 이 실제로 붙은
+        수량만 포지션에 더한다. 진입 매수는 일부만 붙어도 전량 체결로 근사하지만,
+        추가매수에서 그렇게 하면 장부 수량이 잔고보다 커져 청산 매도가 무보유 매도로
+        거부되거나(전량) 체결 확인이 영영 안 끝난다(잔량 불일치).
+
+        P3 간격 제한은 진입·매도와 같다. 취소 직전(``force``) 한 번은 캐시를 우회해
+        실조회한다 — 어댑터 잔고 캐시(TTL 5초)로는 방금 붙은 체결을 놓쳐 취소를 걸 수 있다.
+        dry-run(또는 주문번호 없음)은 진입과 같은 틱 근사 그대로다.
+        """
+        if not (self._live and pos.add_ord_no):
+            return self._is_buy_filled(pos.add_ord_no, float(pos.add_price or 0), pos.code,
+                                       price, force=force)
+        if pos.add_base_qty is None:
+            return False
+        if not self._fill_poll_due(pos.code, pos.add_ord_no, force=force):
+            return False   # 간격 안 — HTTP 없이 '아직 미체결'
+        held = self._held_qty(pos.code, force=force)
+        if held is None:
+            return False   # 조회 실패 → 체결 단정 안 함(fail-safe)
+        return held >= pos.add_base_qty + pos.add_pending_qty
+
+    def _settle_add_cancel(self, pos: LivePosition, ts: datetime, reason: str) -> None:
+        """추가매수 취소가 **성사된 뒤** 정리. live 는 취소 전 부분 체결분을 반영한다.
+
+        취소는 잔량에만 걸린다. 그 전에 일부가 붙었다면 그 주식은 계좌에 있으므로
+        포지션 수량에 더해야 청산 매도가 계좌와 맞는다. 실조회로 기준 대비 증가분을
+        재고(0~추가수량으로 자름), 조회가 실패하면 수량을 지어내지 않고 경보만 남긴다.
+        """
+        part = 0
+        if self._live and pos.add_ord_no and pos.add_base_qty is not None:
+            held = self._held_qty(pos.code, force=True)
+            if held is None:
+                self._notice(
+                    f"[주문][경보] {reason} 후 잔고조회 실패 — {pos.name}({pos.code}) "
+                    f"추가매수 {pos.add_pending_qty}주 중 부분체결 여부 미상 · 수동 확인 필요"
+                )
+            else:
+                part = max(0, min(pos.add_pending_qty, held - pos.add_base_qty))
+        if part > 0:
+            self._journal("buy", pos.code, part, pos.add_price, ts, pos.add_ord_no)
+            pos.qty += part
+            self._notice(
+                f"[주문] {reason}(부분체결) — {pos.name}({pos.code}) +{part}/{pos.add_pending_qty}주 "
+                f"@ {(pos.add_price or 0):,} 반영, 잔량 취소 (누적 {pos.qty}주)"
+            )
+        else:
+            self._notice(f"[주문] {reason} — {pos.name}({pos.code}) {pos.add_pending_qty}주")
+        self._reset_add(pos)
 
     def _maybe_partial(self, pos: LivePosition, ts: datetime, price: float) -> bool:
         """1차 분할 매도를 접수한다(만쥬 §5-2 "분할 또는 전량 매도"). 접수했으면 True.
@@ -784,13 +867,7 @@ class OrderExecutor:
                             f"이번 flush 는 이 포지션을 건너뛴다"
                         )
                         continue
-                    self._notice(
-                        f"[주문] 불타기마감취소 — {pos.name}({pos.code}) {pos.add_pending_qty}주"
-                    )
-                    pos.add_pending_qty = 0
-                    pos.add_ord_no = None
-                    pos.add_price = None
-                    pos.add_deadline = None
+                    self._settle_add_cancel(pos, now, "불타기마감취소")
                 if pos.last_price is None:
                     self._notice(
                         f"[주문][경보] 마감청산 불가 — {pos.name}({pos.code}) {pos.qty}주: "
