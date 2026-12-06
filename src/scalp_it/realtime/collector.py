@@ -525,6 +525,12 @@ class KiwoomRealtimeCollector:
         self.added_codes: list[str] = []      # 장중에 붙인 종목(집계·복기용)
         self.rejected_codes: list[str] = []   # 자리가 없어 못 붙인 종목
         self.removed_codes: list[str] = []    # 자리를 비우려 내린 종목
+        # 장중 REG·REMOVE 에 키움이 return_code≠0 으로 답한 횟수. 응답에 종목 목록이 없어 어느 배치의
+        # 응답인지 확실히 짝지을 수 없으므로 have·added_codes 는 되돌리지 않는다 — 로그와 이 카운터로만 드러낸다.
+        self.reg_rejections = 0
+        self._last_add: dict[str, list[str]] = {}   # grp_no → 직전 장중 REG 배치(거절 로그의 단서)
+        # PING 응답 태스크 — 참조를 들고 있어야 GC 되지 않고, 실패도 회수된다.
+        self._bg_tasks: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------- 공개 API
 
@@ -595,11 +601,22 @@ class KiwoomRealtimeCollector:
                     # 장중 추가(만쥬 §6)를 보내려면 살아 있는 소켓이 필요하다.
                     self._live_ws[grp_no] = (ws, codes)
                     await self._listen(ws)
+                    # 서버의 정상 close(1000·1001)는 `async for` 를 예외 없이 끝낸다. 예전엔 여기서 곧장
+                    # 루프 맨 위로 돌아가 로그·백오프·재연결 집계 없이 즉시 재접속했다 — 같은 키로 밀려난
+                    # 두 프로세스가 서로를 무한히 밀어내는 tight loop 다(audit A-03). 끊김으로 다룬다.
+                    if not self._stop.is_set():
+                        raise ConnectionError(
+                            f"서버가 연결을 닫음(code={getattr(ws, 'close_code', None)}, "
+                            f"reason={getattr(ws, 'close_reason', None)!r})")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — 어떤 끊김도 재연결로 흡수
                 if self._stop.is_set():
                     break
+                # 죽은 소켓을 남기면 백오프 동안 장중 추가가 거기로 send 한다(A-15). 비우면 add_codes 가
+                # "소켓 미연결"로 거절·기록한다. 종목 목록(codes)은 이 루프가 들고 있어 재REG 에 그대로 쓴다.
+                self._live_ws.pop(grp_no, None)
+                self._last_add.pop(grp_no, None)
                 self.reconnects += 1
                 self._log(f"[conn{grp_no}] 끊김: {exc} — {backoff:.0f}s 후 재연결·재REG")
                 await self._sleep_or_stop(backoff)
@@ -660,10 +677,13 @@ class KiwoomRealtimeCollector:
             await ws.send(json.dumps(
                 build_reg_message(ok, self._types, grp_no, refresh="1")))
         except Exception as exc:  # noqa: BLE001 — 추가 실패로 수집을 죽이지 않는다
-            self._log(f"[conn{grp_no}] 장중 REG 추가 실패: {exc}")
-            return [], list(codes)
+            # 못 붙인 것도 거절이다 — 기록하지 않으면 커버리지 거절 집계에서 빠진다(A-15).
+            self._log(f"[conn{grp_no}] 장중 REG 추가 실패 — 거절 {len(ok)}종목: {exc}")
+            self.rejected_codes.extend(ok)
+            return [], [*rejected, *ok]
         have.extend(ok)
         self.added_codes.extend(ok)
+        self._last_add[grp_no] = list(ok)
         self._log(f"[conn{grp_no}] 장중 구독 추가 {len(ok)}종목: {', '.join(ok)}")
         return ok, rejected
 
@@ -742,9 +762,12 @@ class KiwoomRealtimeCollector:
         trnm = msg.get("trnm") if isinstance(msg, dict) else None
         if trnm == "PING":
             # 키움 keep-alive. 받은 그대로 돌려줘야 연결이 유지된다.
-            asyncio.create_task(ws.send(raw))
+            task = asyncio.create_task(ws.send(raw))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_task_done)
             return
         if trnm != "REAL":
+            self._handle_control(ws, msg)
             return
         self.frames_seen += 1
         if self.vi_raw_dumped < VI_RAW_DUMP_LIMIT:
@@ -764,6 +787,42 @@ class KiwoomRealtimeCollector:
                 q["recv_ts"] = now
             self._qevent_buf.extend(quotes)
         self._vi_buf.extend(vis)
+
+    def _bg_task_done(self, task: asyncio.Task) -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()   # 회수하지 않으면 "Task exception was never retrieved" 만 남는다
+        if exc is not None and self._log:
+            self._log(f"PING 응답 전송 실패: {exc}")
+
+    def _handle_control(self, ws, msg: Any) -> None:
+        """REAL 이 아닌 프레임 — 조용히 버리지 않고 의미 있는 것만 남긴다(A-03·A-04).
+
+        - ``SYSTEM``: 키움 세션 통지(R10001 "동일 App key 접속, 기존 세션 종료" 등). 곧 끊김이 뒤따르므로 원인을 남긴다.
+        - ``return_code`` ≠ 0 인 응답(장중 REG·REMOVE 거절 등): 경보 로그 + :attr:`reg_rejections`.
+          응답에 종목 목록이 없어 어느 배치의 거절인지 확실히 짝지을 수 없으므로 구독 목록은 되돌리지 않고,
+          직전 장중 추가 배치를 단서로만 찍는다.
+        """
+        if not isinstance(msg, dict):
+            return
+        trnm = msg.get("trnm")
+        if trnm == "SYSTEM":
+            self._log(f"[SYSTEM] {json.dumps(msg, ensure_ascii=False, default=str)[:300]}")
+            return
+        rc = str(msg.get("return_code", "0")).strip()
+        if rc in ("0", ""):
+            return
+        grp_no = next((g for g, (w, _c) in self._live_ws.items() if w is ws), None)
+        hint = ""
+        if trnm == "REG":
+            last = self._last_add.get(grp_no) if grp_no is not None else None
+            if last:
+                hint += f" · 직전 장중 추가: {', '.join(last[:10])}"
+            hint += " — 구독 목록은 낙관적으로 반영된 그대로다"
+        if trnm in ("REG", "REMOVE"):
+            self.reg_rejections += 1
+        self._log(f"[경보][conn{grp_no}] {trnm} 거절 rc={rc} {msg.get('return_msg', '')!s}{hint}")
 
     def _dump_vi_raw(self, msg: dict) -> None:
         """REAL 프레임의 1h 아이템을 원문 그대로 로그에 남긴다(상한 VI_RAW_DUMP_LIMIT)."""
