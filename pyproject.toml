@@ -55,6 +55,18 @@ packages = ["src/scalp_it"]
 line-length = 100
 target-version = "py310"
 
+[tool.ruff.lint]
+# PLW1514: open()·read_text()·write_text() 에 encoding 을 빠뜨리면 Windows(cp949·cp1252)에서 한글 파일이 UnicodeDecodeError 로 죽는다.
+# select 를 명시한다 — preview 를 켜면 ruff 0.16 의 기본 규칙 집합이 넓어지므로 기존 기본값(E4·E7·E9·F)을 그대로 적는다.
+select = ["E4", "E7", "E9", "F", "PLW1514"]
+# PLW1514 는 ruff 0.16 에서 아직 preview 규칙이라 preview 를 켜야 동작한다. explicit-preview-rules 로 select 에 코드를 정확히 적은 preview 규칙만 켠다.
+preview = true
+explicit-preview-rules = true
+
+[tool.ruff.lint.per-file-ignores]
+# autoresearch 평가기는 MANIFEST.json sha 로 봉인된 고정 파일이라(program.md "고치지 않는다") 인코딩 수정을 넣지 않는다.
+"research/autoresearch/prepare.py" = ["PLW1514"]
+
 # 타입 검사는 작고 주석이 잘 달린 모듈 허용 목록만 본다(CI `typecheck` 잡, main push 에서도 돈다).
 # 목록 밖 모듈은 import 를 따라가되 오류를 보고하지 않는다(follow_imports = "silent").
 # 모듈을 늘릴 때는 그 모듈이 CI 에서 초록인지 PR 로 먼저 확인한다 — main 이 빨가면 07:50 배포 게이트가 멈춘다.

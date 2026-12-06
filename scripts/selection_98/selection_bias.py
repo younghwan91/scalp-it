@@ -82,7 +82,7 @@ def load_study(name: str) -> list[dict]:
     """한 연구의 모든 시드·모든 평가 회차를 `pick()` 이 보는 순서대로 이어 붙인다."""
     rows: list[dict] = []
     for f in sorted(glob.glob(str(RL_ROOT / name / "seed*" / "val_log.json"))):
-        rows.extend(json.loads(Path(f).read_text()))
+        rows.extend(json.loads(Path(f).read_text(encoding="utf-8")))
     return rows
 
 
@@ -189,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
               f"일평균 {t['val_daymean_bp']:+8.1f}bp · 풀링 {t['val_mean_bp']:+8.1f}bp "
               f"({'같은' if rec['same_checkpoint'] else '다른'} 체크포인트)")
     OUT_JSON.parent.mkdir(exist_ok=True)
-    OUT_JSON.write_text(json.dumps(out, indent=1))
+    OUT_JSON.write_text(json.dumps(out, indent=1), encoding="utf-8")
     print(f"\n→ {OUT_JSON}")
     return 0
 

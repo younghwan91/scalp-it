@@ -28,7 +28,7 @@ def verdicts() -> list[dict]:
                     continue
                 if j.get("event") == "end" and isinstance(j.get("result"), dict) and "verdict" in j["result"]:
                     rec = j
-        row = {"study": d.name, "locked": json.loads(Path(f).read_text()).get("ts", "")[:10]}
+        row = {"study": d.name, "locked": json.loads(Path(f).read_text(encoding="utf-8")).get("ts", "")[:10]}
         if rec:
             r = rec["result"]
             g = r.get("gates", r)

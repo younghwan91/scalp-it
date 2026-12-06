@@ -98,7 +98,7 @@ def main() -> int:
     Path("data").mkdir(exist_ok=True)
     Path(a.out).write_text(json.dumps({"horizon": a.horizon, "pooled_d_median": pooled_md,
                                        "matched_d_median": wmed, "matched_d_mean": wmean,
-                                       "buckets": rows}, indent=1))
+                                       "buckets": rows}, indent=1), encoding="utf-8")
     print(f"→ {a.out}")
     return 0
 

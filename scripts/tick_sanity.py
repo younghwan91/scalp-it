@@ -316,7 +316,7 @@ def _load_env(path: str | None) -> None:
     _sibling_env = pathlib.Path(__file__).resolve().parents[2] / "quant-airflow" / ".env"
     for cand in (path, "../quant-airflow/.env", str(_sibling_env)):
         if cand and pathlib.Path(cand).exists():
-            for line in pathlib.Path(cand).read_text().splitlines():
+            for line in pathlib.Path(cand).read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)

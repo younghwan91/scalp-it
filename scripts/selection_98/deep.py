@@ -226,7 +226,7 @@ def main(argv: list[str]) -> int:
               f"(선택 풀링 {w['selected_pooled_bp']:+.1f}bp vs 후보 중앙 "
               f"{w['candidate_pooled_median_bp']:+.1f}bp) · 귀무에서 그럴 확률 {w['null_prob_worse']:.1%}")
     OUT_JSON.parent.mkdir(exist_ok=True)
-    OUT_JSON.write_text(json.dumps(out, indent=1))
+    OUT_JSON.write_text(json.dumps(out, indent=1), encoding="utf-8")
     print(f"\n→ {OUT_JSON}")
     return 0
 

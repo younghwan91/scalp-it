@@ -59,7 +59,7 @@ def _missing_prep(model: Path) -> Path | None:
     """RL 연구(selected.json)가 고른 시드의 prep.pkl 이 없으면 그 경로를, 아니면 None."""
     if model.name != "selected.json":
         return None
-    prep = model.parent / f"seed{json.loads(model.read_text())['seed']}" / "prep.pkl"
+    prep = model.parent / f"seed{json.loads(model.read_text(encoding='utf-8'))['seed']}" / "prep.pkl"
     return None if prep.exists() else prep
 
 

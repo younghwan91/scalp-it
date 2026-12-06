@@ -125,7 +125,7 @@ def main() -> int:
         print(f"H={h:>4}s n={rec['n_sec']:,}  테이커 {rec['taker_median']:+7.1f}bp({rec['taker_frac_pos']:.0%}) · "
               f"메이커 {rec['maker_median']:+7.1f}bp({rec['maker_frac_pos']:.0%}){pess}")
     Path("data").mkdir(exist_ok=True)
-    Path("data/ceiling95_etf.json").write_text(json.dumps(out, indent=1))
+    Path("data/ceiling95_etf.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     print("\n→ data/ceiling95_etf.json")
     return 0
 

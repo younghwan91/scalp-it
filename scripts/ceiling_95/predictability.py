@@ -278,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"상위1% {t01['mean_bp']:+6.1f}bp({t01['lift_vs_all_bp']:+5.1f}) · "
                   f"상위1% 중앙 {t01['median_bp']:+6.1f}bp")
     Path("data").mkdir(exist_ok=True)
-    Path("data/predictability96.json").write_text(json.dumps(out, indent=1))
+    Path("data/predictability96.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     print("\n→ data/predictability96.json")
     return 0
 
