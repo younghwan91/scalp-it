@@ -1354,7 +1354,24 @@ def _connect_order_client(args: argparse.Namespace, guard: Any) -> tuple[Any, An
         print(f"[주문] 계좌/잔고 조회 실패 → 안전상 주문 실행기 비활성(fail-closed): {exc}",
               file=sys.stderr)
         return None, ()
+    # 매수 직전 잔고 가드·체결 확인이 on_frame 안에서 REST 를 타지 않게 백그라운드로 갱신한다
+    # (감사 A-07). 스냅샷이 묵거나 실패하면 가드는 매수를 거부한다(fail-closed).
+    client.start_holdings_refresher()
     return client, held
+
+
+def _stop_background(bus: AlertBus, executor: OrderExecutor | None) -> None:
+    """종료 시 웹훅 큐를 비우고(최대 몇 초) 잔고 갱신 스레드를 멈춘다. 실패는 경고만."""
+    try:
+        bus.close()
+    except Exception as exc:  # noqa: BLE001 — 종료 정리 실패가 요약 출력을 막으면 안 된다
+        print(f"[알림] 종료 정리 실패: {exc}", file=sys.stderr, flush=True)
+    stop = getattr(getattr(executor, "_client", None), "stop_holdings_refresher", None)
+    if callable(stop):
+        try:
+            stop()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[주문] 잔고 갱신 스레드 정리 실패: {exc}", file=sys.stderr, flush=True)
 
 
 def build_poslog(args: argparse.Namespace, guard: RiskGuard | None) -> PositionLogSink | None:
@@ -1434,6 +1451,7 @@ def run_realtime(args: argparse.Namespace, conn: Any, detector: PairDetector,
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
         print(executor.summary(), flush=True)
+    _stop_background(bus, executor)
     print(f"누적 알림 {bus.count}건.", flush=True)
     return 0
 
@@ -1690,6 +1708,7 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
         print(executor.summary(), file=sys.stderr, flush=True)
+    _stop_background(bus, executor)
     if rl_shadow is not None:
         try:
             rl_shadow.stop()

@@ -67,11 +67,12 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import httpx
 from krx_quant_core.execution import OrderBlocked as _CoreOrderBlocked
@@ -223,6 +224,25 @@ class OrderIntent(_CoreOrderIntent):
             raise KiwoomError(str(exc)) from None
 
 
+# --------------------------------------------------------------------- 백그라운드 잔고
+
+#: 백그라운드 잔고 갱신 주기(초). 매수 신호가 없어도 이 주기로 ``kt00018`` 을 부른다
+#: (장중 6.5시간 ≈ 1.2만 회 — 조회 한도에 비해 작다).
+HOLDINGS_REFRESH_INTERVAL_S = 2.0
+
+
+class _HoldingsSnapshot(NamedTuple):
+    """백그라운드 잔고 스냅샷 한 장. 스레드 간에 **튜플 하나로 통째로** 바꿔 끼운다(원자적).
+
+    ``at`` 은 조회를 **시작한** 단조 시각이다(끝난 시각이 아니다) — 나이를 늘 크게 잰다(보수적).
+    조회가 실패하면 ``rows`` 는 None, ``error`` 에 사유가 남는다.
+    """
+
+    at: float
+    rows: tuple[dict[str, Any], ...] | None
+    error: str | None
+
+
 # --------------------------------------------------------------------- 클라이언트
 
 class KiwoomOrderClient:
@@ -246,6 +266,7 @@ class KiwoomOrderClient:
         clock: Callable[[], datetime] | None = None,
         verify_holdings_before_order: bool = True,
         holdings_ttl: float = 5.0,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         held_stock_codes()  # fail-closed: 차단 목록 없이는 클라이언트를 만들지 않는다
         self._auth = KiwoomClient(
@@ -277,6 +298,12 @@ class KiwoomOrderClient:
         self._holdings_ttl = float(holdings_ttl)
         self._holdings_cache: list[dict[str, Any]] | None = None
         self._holdings_at: float = 0.0
+        self._mono = monotonic or time.monotonic
+        # 백그라운드 잔고 갱신(감사 A-07). 켜져 있으면 프레임 경로(submit·is_filled)는 HTTP 를
+        # 타지 않고 이 스냅샷만 읽는다. 꺼져 있으면(기본) 예전처럼 동기 조회한다.
+        self._bg_snapshot: _HoldingsSnapshot | None = None
+        self._bg_thread: threading.Thread | None = None
+        self._bg_stop = threading.Event()
 
     @property
     def guard(self) -> OrderGuardConfig:
@@ -337,11 +364,25 @@ class KiwoomOrderClient:
         return no[:4] + "*" * (len(no) - 4)
 
     def holdings(self, *, force: bool = False) -> list[dict[str, Any]]:
-        """``kt00018`` 보유 종목 리스트. 코드는 6자리로 정규화. TTL 캐시."""
-        now = time.monotonic()
+        """``kt00018`` 보유 종목 리스트. 코드는 6자리로 정규화. TTL 캐시.
+
+        백그라운드 갱신이 켜져 있으면(``force`` 아님) HTTP 를 타지 않는다 — 스냅샷이
+        ``holdings_ttl`` 안이면 그것을, 아니면(묵음·조회 실패) :class:`KiwoomError` 를 던진다.
+        호출부(``is_filled``·매수 직전 가드)는 이 예외를 이미 fail-safe/fail-closed 로 다룬다.
+        """
+        if not force and self.holdings_refresher_running:
+            return list(self._fresh_snapshot_rows())
+        now = self._mono()
         if (not force and self._holdings_cache is not None
                 and (now - self._holdings_at) < self._holdings_ttl):
             return self._holdings_cache
+        out = self._fetch_holdings()
+        self._holdings_cache = out
+        self._holdings_at = now
+        return out
+
+    def _fetch_holdings(self) -> list[dict[str, Any]]:
+        """``kt00018`` 한 번 조회해 정규화한다(캐시 안 건드림)."""
         payload = self._read(
             ACCOUNT_PATH, BALANCE_API_ID, {"qry_tp": "1", "dmst_stex_tp": "KRX"}, "잔고 조회"
         )
@@ -358,15 +399,89 @@ class KiwoomOrderClient:
                 "sellable": strip_sign(row.get("trde_able_qty")),
                 "cur_prc": strip_sign(row.get("cur_prc")),
             })
-        self._holdings_cache = out
-        self._holdings_at = now
         return out
+
+    # ----- 백그라운드 잔고 갱신 (감사 A-07) -----------------------------------
+    #
+    # 왜: 매수 직전 잔고조회가 WebSocket on_frame 안에서 동기로 돌아, 키움 REST 가 느리면
+    # (httpx timeout 30초) 틱 수신·PING 이 그만큼 멈췄다. 이제 데몬 스레드가
+    # HOLDINGS_REFRESH_INTERVAL_S 마다 조회해 스냅샷을 바꿔 끼우고, 프레임 경로는 그것만 읽는다.
+    #
+    # 묵음 한도(staleness bound) = ``holdings_ttl``(기본 5초), 조회 **시작** 시각 기준.
+    # 왜 안전한가: 예전 동기 경로도 같은 ``holdings_ttl`` 캐시를 썼다 — 매수 가드는 이미 최대
+    # 5초 묵은 잔고로 판정해 왔다. 한도를 넘거나, 마지막 조회가 실패했거나, 스냅샷이 아직
+    # 없으면 예전 "조회 실패"와 같은 사유로 매수를 거부한다(fail-closed). 갱신 스레드가 죽거나
+    # 멈춰도 스냅샷이 묵어 가드가 닫힌다. 달라지는 결정은 하나 — REST 가 한도보다 느리게
+    # 성공하던 경우(예전엔 최대 30초 기다렸다 통과)가 이제 거부다. 더 보수적인 쪽이다.
+    # 주문 POST 는 여전히 호출 스레드에서 같은 타임아웃으로 한 번만 나간다(여기서 안 바꾼다).
+
+    @property
+    def holdings_refresher_running(self) -> bool:
+        """갱신을 켰고 아직 안 껐다. 스레드가 죽었어도 True — 스냅샷이 묵어 가드가 닫힌다."""
+        return self._bg_thread is not None
+
+    def refresh_holdings_snapshot(self) -> _HoldingsSnapshot:
+        """잔고를 한 번 조회해 백그라운드 스냅샷을 바꿔 끼운다. 실패도 스냅샷으로 남긴다."""
+        started = self._mono()
+        try:
+            snap = _HoldingsSnapshot(started, tuple(self._fetch_holdings()), None)
+        except Exception as exc:  # noqa: BLE001 — 어떤 실패든 스냅샷에 남겨 가드를 닫는다
+            snap = _HoldingsSnapshot(started, None, f"{type(exc).__name__}: {exc}")
+        self._bg_snapshot = snap
+        return snap
+
+    def start_holdings_refresher(self, interval: float = HOLDINGS_REFRESH_INTERVAL_S) -> None:
+        """백그라운드 잔고 갱신 데몬 스레드를 띄운다(이미 돌면 무시).
+
+        방금 동기로 받은 잔고(``holdings_ttl`` 안)가 있으면 첫 스냅샷으로 쓴다 — 기동 직후
+        첫 갱신 전 매수 신호가 괜히 막히지 않게. 없으면 첫 갱신 전까지 매수는 막힌다.
+        """
+        if self.holdings_refresher_running:
+            return
+        if (self._bg_snapshot is None and self._holdings_cache is not None
+                and (self._mono() - self._holdings_at) < self._holdings_ttl):
+            self._bg_snapshot = _HoldingsSnapshot(
+                self._holdings_at, tuple(self._holdings_cache), None)
+        stop = self._bg_stop = threading.Event()
+        wait = max(0.05, float(interval))
+
+        def _loop() -> None:
+            while not stop.is_set():
+                self.refresh_holdings_snapshot()
+                stop.wait(wait)
+
+        self._bg_thread = threading.Thread(target=_loop, name="kiwoom-holdings", daemon=True)
+        self._bg_thread.start()
+
+    def stop_holdings_refresher(self, timeout: float = 5.0) -> None:
+        """갱신 스레드를 멈춘다. 이후 조회는 예전처럼 동기 경로로 돌아간다."""
+        self._bg_stop.set()
+        t = self._bg_thread
+        if t is not None:
+            t.join(timeout)
+        self._bg_thread = None
+
+    def _fresh_snapshot_rows(self) -> tuple[dict[str, Any], ...]:
+        """묵음 한도 안의 성공 스냅샷 행. 아니면 :class:`KiwoomError`(호출부가 fail-closed)."""
+        snap = self._bg_snapshot
+        if snap is None:
+            raise KiwoomError("백그라운드 잔고 스냅샷이 아직 없다")
+        if snap.error is not None or snap.rows is None:
+            raise KiwoomError(f"백그라운드 잔고조회 실패: {snap.error}")
+        age = self._mono() - snap.at
+        if age >= self._holdings_ttl:   # 예전 TTL 캐시와 같은 경계(age < ttl 만 신선)
+            raise KiwoomError(
+                f"백그라운드 잔고 스냅샷이 {age:.1f}초 묵었다(한도 {self._holdings_ttl:.1f}초)")
+        return snap.rows
 
     def _preorder_holdings_guard(self, intent: OrderIntent) -> str | None:
         """매수 직전 실시간 잔고조회로 보유종목을 이중차단. **fail-closed**.
 
         조회가 실패(타임아웃·에러)하면 주문을 거부한다 — fail-open(조회 실패 →
         주문 강행)이면 이중방어가 무의미. 조회 성공분은 블록리스트에 병합한다.
+
+        백그라운드 갱신이 켜져 있으면 HTTP 없이 스냅샷만 읽는다. 스냅샷이 없거나 실패했거나
+        ``holdings_ttl`` 보다 묵었으면 같은 "잔고조회 실패 → fail-closed" 사유로 거부한다.
         """
         if not self._verify_holdings or intent.side != "buy":
             return None
