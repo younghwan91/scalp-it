@@ -34,7 +34,7 @@ import signal
 import sys
 import time
 import traceback
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime
 from datetime import time as dtime
 from pathlib import Path
@@ -1370,6 +1370,61 @@ def _connect_order_client(args: argparse.Namespace, guard: Any) -> tuple[Any, An
     return client, held
 
 
+#: 이 시각(HHMM) 전에는 신규 진입이 없다고 보고 잔고를 느리게 갱신한다. 09:00 개장 1분 전부터
+#: 빠르게 돌려 첫 신호 때 스냅샷이 신선하게 한다.
+_ENTRY_WINDOW_OPEN_HHMM = "0859"
+
+
+def _entries_possible(args: argparse.Namespace, guard: RiskGuard | None,
+                      now: Callable[[], datetime] | None = None) -> Callable[[], bool]:
+    """신규 매수가 날 수 있는 구간인가 — 잔고 갱신 주기(빠름/느림)를 고르는 술어.
+
+    개장 직전(08:59) 이후, ``--no-entry-after`` 전, 킬스위치 미발동일 때만 True. 판정이
+    틀려도 안전은 그대로다 — 느린 구간에 매수 신호가 오면 묵은 스냅샷으로 가드가 거부하고
+    즉시 갱신을 요청한다(fail-closed).
+    """
+    from .realtime.leader_scan import past_cutoff
+
+    clock = now or datetime.now
+
+    def active() -> bool:
+        hhmm = clock().strftime("%H%M")
+        if hhmm < _ENTRY_WINDOW_OPEN_HHMM:
+            return False
+        if args.no_entry_after.strip() and past_cutoff(hhmm, args.no_entry_after):
+            return False
+        return not (guard is not None and guard.killed)
+
+    return active
+
+
+def _start_background(bus: AlertBus, executor: OrderExecutor | None,
+                      args: argparse.Namespace, guard: RiskGuard | None) -> None:
+    """매수 직전 잔고 가드·체결 확인이 on_frame 안에서 REST 를 타지 않게 백그라운드 갱신을 켠다.
+
+    (감사 A-07) 스냅샷이 없거나 묵으면 가드는 매수를 거부한다(fail-closed). 갱신 실패 연속·
+    복구·스레드 종료는 ``bus.notice`` 로 알린다(웹훅 통지 줄은 버리지 않는다).
+    """
+    start = getattr(getattr(executor, "_client", None), "start_holdings_refresher", None)
+    if not callable(start):
+        return
+    start(active=_entries_possible(args, guard), notice=bus.notice)
+
+
+def _stop_background(bus: AlertBus, executor: OrderExecutor | None) -> None:
+    """종료 시 웹훅 큐를 비우고(최대 몇 초) 잔고 갱신 스레드를 멈춘다. 실패는 경고만."""
+    try:
+        bus.close()
+    except Exception as exc:  # noqa: BLE001 — 종료 정리 실패가 요약 출력을 막으면 안 된다
+        log_line(f"[알림] 종료 정리 실패: {exc}", file=sys.stderr)
+    stop = getattr(getattr(executor, "_client", None), "stop_holdings_refresher", None)
+    if callable(stop):
+        try:
+            stop()
+        except Exception as exc:  # noqa: BLE001
+            log_line(f"[주문] 잔고 갱신 스레드 정리 실패: {exc}", file=sys.stderr)
+
+
 def build_poslog(args: argparse.Namespace, guard: RiskGuard | None) -> PositionLogSink | None:
     """포지션 로그 sink 를 만들고 가드 청산 콜백에 연결한다."""
     if guard is None or args.dry_run:
@@ -1408,6 +1463,7 @@ def run_realtime(args: argparse.Namespace, conn: Any, detector: PairDetector,
     bus = build_default_bus(log_path=args.log, bell=args.bell,
                             discord=not args.no_discord, dry_run=args.dry_run)
     poslog = build_poslog(args, guard)
+    _start_background(bus, executor, args, guard)
     # 워밍업: 최근 lookback 초의 틱을 먼저 먹여 롤링 창을 채운다.
     now = datetime.now()  # noqa: DTZ005 — KST 로컬
     warm_since = now.timestamp() - args.lookback
@@ -1440,6 +1496,8 @@ def run_realtime(args: argparse.Namespace, conn: Any, detector: PairDetector,
             time.sleep(args.poll_interval)
     except KeyboardInterrupt:
         print("\n중단.", file=sys.stderr)
+    finally:
+        _stop_background(bus, executor)   # 예외로 빠져도 웹훅 큐를 비우고 갱신 스레드를 멈춘다
     if guard is not None:
         guard.flush_expired(datetime.now())  # noqa: DTZ005
         print(guard.status_line(), flush=True)
@@ -1617,6 +1675,7 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     bus = build_default_bus(log_path=args.log, bell=args.bell,
                             discord=not args.no_discord, dry_run=args.dry_run)
     poslog = build_poslog(args, guard)
+    _start_background(bus, executor, args, guard)
 
     # 전용 키 우선 — 없으면 기본 키(그 경우 tick-collect 를 대체해야 함).
     keys = KiwoomSettings.from_env()
@@ -1784,6 +1843,7 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     try:
         asyncio.run(_main())
     finally:
+        _stop_background(bus, executor)   # 크래시여도 웹훅 큐를 비우고 갱신 스레드를 멈춘다
         if conn is not None:
             conn.close()
         if conn2 is not None:
