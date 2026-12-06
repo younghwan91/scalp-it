@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..settings import CollectorSettings, DatabaseSettings
+from .logutil import log_line
 from .schemas import QuoteEventRow, QuoteRow, TickRow, ViRow
 
 WS_URL = "wss://api.kiwoom.com:10000/api/dostk/websocket"
@@ -480,6 +481,36 @@ class _LoopLock:
         return self._lock
 
 
+#: 행 내용 탓에 몇 번을 다시 넣어도 똑같이 실패하는 SQLSTATE 계열 — 22 데이터 예외, 23 제약 위반,
+#: 42 문법·스키마(없는 컬럼 등). 08(연결)·53(자원)·57(관리자 종료) 같은 나머지는 순단으로 본다.
+_POISON_SQLSTATE_CLASSES = ("22", "23", "42")
+
+
+def _is_poison_error(exc: BaseException) -> bool:
+    """insert 예외가 **결정적**(같은 행이면 매번 실패)인가 — 그러면 재연결·재시도가 아니라 격리 대상이다.
+
+    순단(OperationalError·InterfaceError·끊긴 소켓)은 False — 기존대로 보존·스풀·재연결한다.
+    psycopg2 는 지연·선택 임포트한다(테스트·sqlite 전용 환경엔 없을 수 있다). sqlite3 예외도 같은 계열로 본다.
+    """
+    import sqlite3
+
+    code = getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)
+    if isinstance(code, str) and len(code) >= 2:
+        return code[:2] in _POISON_SQLSTATE_CLASSES
+    # 행을 SQL 인자로 바꾸는 단계(store 의 int()·row["seq"] 등)에서 난 오류 — 스풀에서 되살린 이상한 행.
+    if isinstance(exc, (KeyError, ValueError, TypeError)):
+        return True
+    if isinstance(exc, sqlite3.ProgrammingError) and "closed" in str(exc).lower():
+        return False   # "Cannot operate on a closed database" — 커넥션 문제다
+    if isinstance(exc, (sqlite3.DataError, sqlite3.IntegrityError, sqlite3.ProgrammingError)):
+        return True
+    try:
+        import psycopg2
+    except ImportError:
+        return False
+    return isinstance(exc, (psycopg2.DataError, psycopg2.IntegrityError, psycopg2.ProgrammingError))
+
+
 # --------------------------------------------------------------- 데몬
 
 
@@ -516,7 +547,8 @@ class KiwoomRealtimeCollector:
         self._trade_date = trade_date or date.today()  # noqa: DTZ011 — KST naive, 프로젝트 표준
         self._on_frame = on_frame
         self._max_backoff = max_backoff
-        self._log = log or (lambda m: print(m, flush=True))
+        # 운영 로그엔 시각 접두(A-13) — 끊김·insert 실패가 언제였는지 로그만으로 안다.
+        self._log = log or log_line
 
         self._reg_limit = int(reg_limit)   # 장중 추가(add_codes)가 한도를 알아야 한다
         if per_conn is None:
@@ -990,6 +1022,102 @@ class KiwoomRealtimeCollector:
             if self._log:
                 self._log(f"spool 삭제 실패({buf_attr}): {exc}")
 
+    def _rollback_quietly(self) -> None:
+        with contextlib.suppress(Exception):
+            self._conn.rollback()
+
+    def _isolate_poison(
+        self, buf_attr: str, insert_fn: Any, counter: str, batch: list[dict], exc: BaseException,
+    ) -> bool:
+        """결정적 insert 오류 — 배치를 반씩 쪼개 넣어 범인 행만 격리 파일로 빼고 나머지는 넣는다(A-09).
+
+        예전엔 모든 오류를 순단으로 봐서 불량 행 하나가 섞인 배치가 flush 마다 실패·재연결·스풀을 영원히
+        반복했고 버퍼는 계속 자랐다. 쪼개는 도중 순단이 나면 거기서 멈춘다: 이미 들어간 행·격리한 행만 빼고
+        나머지는 순서대로 버퍼에 남겨 기존 순단 경로(스풀·재연결)로 넘긴다. 돌려주는 값은 ``_try`` 와 같다.
+        """
+        self._rollback_quietly()
+        stored = 0
+        poison: list[tuple[dict, str]] = []
+        pending: list[dict] = []           # 아직 안 들어간(판정도 못 한) 행 — 원래 순서
+        transient: list[BaseException] = []
+
+        def _bisect(lo: int, hi: int, err: BaseException) -> None:
+            nonlocal stored
+            if hi - lo == 1:
+                poison.append((batch[lo], f"{type(err).__name__}: {err}"))
+                return
+            mid = (lo + hi) // 2
+            for a, b in ((lo, mid), (mid, hi)):
+                if transient:
+                    pending.extend(batch[a:b])
+                    continue
+                try:
+                    stored += insert_fn(self._conn, batch[a:b])
+                except Exception as sub:  # noqa: BLE001 — 분류해서 쪼개거나 순단으로 넘긴다
+                    self._rollback_quietly()
+                    if _is_poison_error(sub):
+                        _bisect(a, b, sub)
+                    else:
+                        transient.append(sub)
+                        pending.extend(batch[a:b])
+
+        _bisect(0, len(batch), exc)
+        setattr(self, counter, getattr(self, counter) + stored)
+        self._quarantine(buf_attr, poison)
+
+        buf = getattr(self, buf_attr)
+        buf[: len(batch)] = pending        # 배치는 버퍼의 앞부분 — 그 뒤에 붙은 행은 건드리지 않는다
+        if buf:
+            # 앞에서 빠진 행이 있어 파일이 더는 버퍼의 앞부분이 아니다 — 통째로 다시 쓴다(#19 불변식).
+            self._spooled[buf_attr] = self._SPOOL_DIRTY
+            self._write_spool(buf_attr, buf)
+        else:
+            self._clear_spool(buf_attr)
+        if self._log:
+            self._log(f"[경고] insert 결정적 오류({buf_attr}): 배치 {len(batch)}건 중 {stored}건 저장, "
+                      f"{len(poison)}건 격리, {len(pending)}건 보류: {exc}")
+        if transient:
+            if self._log:
+                self._log(f"insert 실패({buf_attr}), 격리 도중 순단 — 남은 {len(pending)}건 보존·재연결 시도: "
+                          f"{transient[0]}")
+            self._reconnect_db()
+            return False
+        return True
+
+    def _quarantine_path(self, buf_attr: str) -> Path | None:
+        if not self._spool_dir:
+            return None
+        return self._spool_dir / f"quarantine-{self._SPOOL_FILES[buf_attr]}"
+
+    def _quarantine(self, buf_attr: str, poison: Sequence[tuple[dict, str]]) -> None:
+        """격리 행을 스풀 옆 ``quarantine-<버퍼>.jsonl`` 에 **덧붙인다**(덮지 않는다). 버리지 않는다.
+
+        한 줄 = ``{"at", "error", "row"}`` — 원인을 고친 뒤 ``row`` 만 다시 넣으면 된다. 파일을 못 쓰면
+        (스풀 폴더 없음·디스크 오류) 행 원문을 로그에 남긴다 — 어느 쪽으로든 사라지지 않게.
+        """
+        if not poison:
+            return
+        at = datetime.now().isoformat(timespec="seconds")  # noqa: DTZ005 — KST naive, 프로젝트 표준
+        lines = "".join(
+            json.dumps({"at": at, "error": err, "row": row}, default=str) + "\n"
+            for row, err in poison
+        )
+        path = self._quarantine_path(buf_attr)
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(lines)
+                if self._log:
+                    self._log(f"[경고] 불량 행 {len(poison)}건 격리 → {path}")
+                return
+            except OSError as exc:
+                if self._log:
+                    self._log(f"격리 파일 쓰기 실패({path}): {exc} — 행 원문을 로그에 남긴다")
+        if self._log:
+            for ln in lines.splitlines():
+                self._log(f"[격리 {buf_attr}] {ln}")
+
     def _load_spool(self) -> None:
         """이전 프로세스가 flush 못 하고 남긴 spool 을 버퍼로 되살린다.
 
@@ -1075,6 +1203,8 @@ class KiwoomRealtimeCollector:
                 self._clear_spool(buf_attr)
                 return True
             except Exception as exc:  # noqa: BLE001 — DB 순단: 배치 보존 후 재연결
+                if _is_poison_error(exc):   # 같은 행이면 매번 실패 — 재시도 대신 격리(A-09)
+                    return self._isolate_poison(buf_attr, insert_fn, counter, batch, exc)
                 if self._log:
                     self._log(f"insert 실패({buf_attr}), 배치 {len(batch)}건 보존·재연결 시도: {exc}")
                 self._write_spool(buf_attr, batch)
