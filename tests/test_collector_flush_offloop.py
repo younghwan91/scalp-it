@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 
 import pytest
@@ -57,6 +58,8 @@ class _FakeStore:
                     assert self.gate.wait(_WAIT_S), "gate 가 열리지 않았다"
                 if self.fail:
                     raise RuntimeError("server closed the connection unexpectedly")
+                if any(r.get("bad") for r in rows):
+                    raise sqlite3.IntegrityError("bad row")
                 self.rows[name].extend(rows)
                 return len(rows)
             finally:
@@ -261,10 +264,34 @@ def test_quote_events_cap_and_counters_after_offloaded_flush(fake, monkeypatch):
     assert c.ticks_stored == 1
 
 
+def test_poison_row_isolated_off_loop_keeps_rows_appended_meanwhile(fake, tmp_path):
+    """불량 행 격리(#31)도 DB 스레드에서 돌고, 그사이 붙은 행은 버퍼 뒤에 그대로 남는다."""
+    fake.gate = threading.Event()
+    c = _collector(spool_dir=tmp_path / "spool")
+    bad = {**_rows(1, 2)[0], "bad": True}
+    c._tick_buf.extend([_rows(0, 1)[0], bad, _rows(2, 3)[0]])
+
+    async def main():
+        flush = asyncio.create_task(c._flush_async())
+        await _wait(fake.entered)
+        c._tick_buf.extend(_rows(3, 5))
+        fake.gate.set()
+        await asyncio.wait_for(flush, _WAIT_S)
+        assert c._tick_buf == _rows(3, 5)
+        assert c.ticks_stored == 2
+        await c._flush_async()
+        c._shutdown_db_pool()
+
+    asyncio.run(main())
+    assert fake.rows["ticks"] == [_rows(0, 1)[0], _rows(2, 3)[0], *_rows(3, 5)]
+    assert c._tick_buf == [] and c.ticks_stored == 4
+    q = tmp_path / "spool" / "quarantine-ticks.jsonl"
+    assert [json.loads(ln)["row"] for ln in q.read_text().splitlines()] == [bad]
+    assert not (tmp_path / "spool" / "ticks.jsonl").exists()
+
+
 def test_sqlite_connection_stays_on_the_loop_thread(tmp_path):
     """sqlite 커넥션은 만든 스레드 밖에서 못 쓴다 — 처음 받은 게 sqlite 면 예전처럼 루프에서 쓴다."""
-    import sqlite3
-
     conn = sqlite3.connect(tmp_path / "rt.db")
     try:
         c = KiwoomRealtimeCollector("tok", ["005930"], conn=conn, log=lambda m: None)
@@ -280,7 +307,6 @@ def test_sqlite_connection_stays_on_the_loop_thread(tmp_path):
 
 
 def test_offloaded_flush_reconnects_via_env_dsn_in_db_thread(tmp_path, monkeypatch):
-    import sqlite3
     from datetime import date
 
     from scalp_it.realtime.store import count_ticks, init_realtime_tables

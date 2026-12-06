@@ -462,6 +462,34 @@ def plan_additions(
     return ok, rejected
 
 
+#: 행 내용 탓에 몇 번을 다시 넣어도 똑같이 실패하는 SQLSTATE 계열 — 22 데이터 예외, 23 제약 위반,
+#: 42 문법·스키마(없는 컬럼 등). 08(연결)·53(자원)·57(관리자 종료) 같은 나머지는 순단으로 본다.
+_POISON_SQLSTATE_CLASSES = ("22", "23", "42")
+
+
+def _is_poison_error(exc: BaseException) -> bool:
+    """insert 예외가 **결정적**(같은 행이면 매번 실패)인가 — 그러면 재연결·재시도가 아니라 격리 대상이다.
+
+    순단(OperationalError·InterfaceError·끊긴 소켓)은 False — 기존대로 보존·스풀·재연결한다.
+    psycopg2 는 지연·선택 임포트한다(테스트·sqlite 전용 환경엔 없을 수 있다). sqlite3 예외도 같은 계열로 본다.
+    """
+    code = getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)
+    if isinstance(code, str) and len(code) >= 2:
+        return code[:2] in _POISON_SQLSTATE_CLASSES
+    # 행을 SQL 인자로 바꾸는 단계(store 의 int()·row["seq"] 등)에서 난 오류 — 스풀에서 되살린 이상한 행.
+    if isinstance(exc, (KeyError, ValueError, TypeError)):
+        return True
+    if isinstance(exc, sqlite3.ProgrammingError) and "closed" in str(exc).lower():
+        return False   # "Cannot operate on a closed database" — 커넥션 문제다
+    if isinstance(exc, (sqlite3.DataError, sqlite3.IntegrityError, sqlite3.ProgrammingError)):
+        return True
+    try:
+        import psycopg2
+    except ImportError:
+        return False
+    return isinstance(exc, (psycopg2.DataError, psycopg2.IntegrityError, psycopg2.ProgrammingError))
+
+
 # --------------------------------------------------------------- 데몬
 
 
@@ -975,6 +1003,103 @@ class KiwoomRealtimeCollector:
             if self._log:
                 self._log(f"spool 삭제 실패({buf_attr}): {exc}")
 
+    def _rollback_quietly(self) -> None:
+        with contextlib.suppress(Exception):
+            self._conn.rollback()
+
+    def _isolate_poison(
+        self, buf_attr: str, insert_fn: Any, batch: list[dict], exc: BaseException,
+    ) -> tuple[bool, int, list[dict]]:
+        """결정적 insert 오류 — 배치를 반씩 쪼개 넣어 범인 행만 격리 파일로 빼고 나머지는 넣는다(A-09).
+
+        예전엔 모든 오류를 순단으로 봐서 불량 행 하나가 섞인 배치가 flush 마다 실패·재연결·스풀을 영원히
+        반복했고 버퍼는 계속 자랐다. 쪼개는 도중 순단이 나면 거기서 멈춘다: 이미 들어간 행·격리한 행만 빼고
+        나머지는 순서대로 버퍼에 남겨 기존 순단 경로(스풀·재연결)로 넘긴다.
+
+        DB 스레드에서 돈다(#25) — 버퍼·통계는 건드리지 않고 ``(성공 여부, 저장 건수, 남길 행)`` 을 돌려준다.
+        루프 스레드의 :meth:`_apply_flush` 가 버퍼 앞의 배치 자리를 "남길 행"으로 바꾸고 건수를 더한다.
+        """
+        self._rollback_quietly()
+        stored = 0
+        poison: list[tuple[dict, str]] = []
+        pending: list[dict] = []           # 아직 안 들어간(판정도 못 한) 행 — 원래 순서
+        transient: list[BaseException] = []
+
+        def _bisect(lo: int, hi: int, err: BaseException) -> None:
+            nonlocal stored
+            if hi - lo == 1:
+                poison.append((batch[lo], f"{type(err).__name__}: {err}"))
+                return
+            mid = (lo + hi) // 2
+            for a, b in ((lo, mid), (mid, hi)):
+                if transient:
+                    pending.extend(batch[a:b])
+                    continue
+                try:
+                    stored += insert_fn(self._conn, batch[a:b])
+                except Exception as sub:  # noqa: BLE001 — 분류해서 쪼개거나 순단으로 넘긴다
+                    self._rollback_quietly()
+                    if _is_poison_error(sub):
+                        _bisect(a, b, sub)
+                    else:
+                        transient.append(sub)
+                        pending.extend(batch[a:b])
+
+        _bisect(0, len(batch), exc)
+        self._quarantine(buf_attr, poison)
+
+        # 버퍼에서 배치 자리는 pending 으로 바뀐다(_apply_flush). 그 뒤에 붙은 행은 아직 파일에 없으니
+        # 파일 = pending 이면 "파일 == 버퍼 앞부분" 이 지켜진다 — 앞에서 행이 빠졌으므로 통째로 다시 쓴다(#19).
+        if pending:
+            self._spooled[buf_attr] = self._SPOOL_DIRTY
+            self._write_spool(buf_attr, pending)
+        else:
+            self._clear_spool(buf_attr)
+        if self._log:
+            self._log(f"[경고] insert 결정적 오류({buf_attr}): 배치 {len(batch)}건 중 {stored}건 저장, "
+                      f"{len(poison)}건 격리, {len(pending)}건 보류: {exc}")
+        if transient:
+            if self._log:
+                self._log(f"insert 실패({buf_attr}), 격리 도중 순단 — 남은 {len(pending)}건 보존·재연결 시도: "
+                          f"{transient[0]}")
+            self._reconnect_db()
+            return False, stored, pending
+        return True, stored, pending
+
+    def _quarantine_path(self, buf_attr: str) -> Path | None:
+        if not self._spool_dir:
+            return None
+        return self._spool_dir / f"quarantine-{self._SPOOL_FILES[buf_attr]}"
+
+    def _quarantine(self, buf_attr: str, poison: Sequence[tuple[dict, str]]) -> None:
+        """격리 행을 스풀 옆 ``quarantine-<버퍼>.jsonl`` 에 **덧붙인다**(덮지 않는다). 버리지 않는다.
+
+        한 줄 = ``{"at", "error", "row"}`` — 원인을 고친 뒤 ``row`` 만 다시 넣으면 된다. 파일을 못 쓰면
+        (스풀 폴더 없음·디스크 오류) 행 원문을 로그에 남긴다 — 어느 쪽으로든 사라지지 않게.
+        """
+        if not poison:
+            return
+        at = datetime.now().isoformat(timespec="seconds")  # noqa: DTZ005 — KST naive, 프로젝트 표준
+        lines = "".join(
+            json.dumps({"at": at, "error": err, "row": row}, default=str) + "\n"
+            for row, err in poison
+        )
+        path = self._quarantine_path(buf_attr)
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(lines)
+                if self._log:
+                    self._log(f"[경고] 불량 행 {len(poison)}건 격리 → {path}")
+                return
+            except OSError as exc:
+                if self._log:
+                    self._log(f"격리 파일 쓰기 실패({path}): {exc} — 행 원문을 로그에 남긴다")
+        if self._log:
+            for ln in lines.splitlines():
+                self._log(f"[격리 {buf_attr}] {ln}")
+
     def _load_spool(self) -> None:
         """이전 프로세스가 flush 못 하고 남긴 spool 을 버퍼로 되살린다.
 
@@ -1040,7 +1165,8 @@ class KiwoomRealtimeCollector:
     #   3) 루프 스레드: 성공한 버퍼에서 앞의 스냅숏 길이만큼 지우고 통계를 더한다(_apply_flush).
     # 버퍼 앞을 지우는 곳은 3) 뿐이고 flush 는 한 번에 하나라, 3) 시점의 buf[:len(스냅숏)] 은 스냅숏과
     # 같다 — 그사이 _handle_raw 가 붙인 행은 그 뒤에 그대로 남는다(유실·중복·순서 뒤바뀜 없음).
-    # 실패하면 버퍼를 아예 안 건드리므로 "되돌려 넣기"가 필요 없다.
+    # 순단으로 실패하면 버퍼를 아예 안 건드리므로 "되돌려 넣기"가 필요 없다. 불량 행 격리(#31) 뒤에는
+    # 배치 자리를 아직 못 넣은 행으로 바꾼다 — 역시 앞부분만 바뀌고 뒤에 붙은 행은 그대로다.
 
     def _take_flush_snapshot(self) -> dict[str, list[dict]]:
         """루프 스레드에서 — 버퍼마다 지금 쌓인 행의 복사본. quote_events 가 꺼져 있으면 빈 목록."""
@@ -1054,7 +1180,7 @@ class KiwoomRealtimeCollector:
 
         DB 순단에 견딘다: insert 가 실패하면 배치는 버퍼에 그대로 남고(유실 방지), spool_dir 가 있으면
         디스크에도 미러링해 프로세스가 죽어도 살아남게 하고, 커넥션을 재생성해 다음 flush 에서 재시도한다.
-        결과: 버퍼마다 insert 된 건수(실패면 None), ``_qevent_buf`` 는 :meth:`_insert_quote_events_io` 결과.
+        결과: 버퍼마다 :meth:`_insert_or_spool` 의 튜플, ``_qevent_buf`` 는 :meth:`_insert_quote_events_io` 결과.
         """
         from . import store
 
@@ -1063,14 +1189,20 @@ class KiwoomRealtimeCollector:
         res: dict[str, Any] = {}
         for attr, fn_name, _counter in self._DB_BUFS:
             res[attr] = self._insert_or_spool(attr, getattr(store, fn_name), snap[attr])
-        db_ok = res["_tick_buf"] is not None and res["_quote_buf"] is not None
+        db_ok = res["_tick_buf"][0] and res["_quote_buf"][0]
         res["_qevent_buf"] = self._insert_quote_events_io(snap["_qevent_buf"], db_ok=db_ok)
         return res
 
-    def _insert_or_spool(self, buf_attr: str, insert_fn: Any, batch: list[dict]) -> int | None:
-        """한 버퍼의 스냅숏을 insert → 넣은 건수. 실패하면 스풀에 미러링·재연결하고 None."""
+    def _insert_or_spool(
+        self, buf_attr: str, insert_fn: Any, batch: list[dict],
+    ) -> tuple[bool, int, list[dict] | None]:
+        """한 버퍼의 스냅숏을 insert → ``(성공 여부, 저장 건수, 배치 자리에 남길 행)``.
+
+        남길 행이 None 이면 버퍼를 그대로 둔다(순단: 스풀에 미러링·재연결하고 다음 flush 에서 재시도).
+        성공이면 ``[]``(배치를 지운다), 불량 행 격리 뒤면 아직 못 넣은 행(:meth:`_isolate_poison`).
+        """
         if not batch:
-            return 0
+            return True, 0, []
         if self._conn is None:
             # 콜드 스타트(아직 한 번도 연결 못 함)나 재연결이 방금 또 실패한
             # 경우 — insert 를 시도할 커넥션 자체가 없다. 그렇다고 그냥
@@ -1080,26 +1212,29 @@ class KiwoomRealtimeCollector:
             # `self._conn` 에 죽은 커넥션 객체를 넣어 검증해서 이 None
             # 경로를 못 잡았다). insert 실패와 동일하게 스풀에 미러링한다.
             self._write_spool(buf_attr, batch)
-            return None
+            return False, 0, None
         try:
             n = insert_fn(self._conn, batch)
         except Exception as exc:  # noqa: BLE001 — DB 순단: 배치 보존 후 재연결
+            if _is_poison_error(exc):   # 같은 행이면 매번 실패 — 재시도 대신 격리(A-09)
+                return self._isolate_poison(buf_attr, insert_fn, batch, exc)
             if self._log:
                 self._log(f"insert 실패({buf_attr}), 배치 {len(batch)}건 보존·재연결 시도: {exc}")
             self._write_spool(buf_attr, batch)
             self._reconnect_db()  # 버퍼는 그대로 두어 다음 flush 에서 재시도(순서 유지)
-            return None
+            return False, 0, None
         self._clear_spool(buf_attr)
-        return n
+        return True, n, []
 
     def _apply_flush(self, snap: Mapping[str, list[dict]], res: Mapping[str, Any]) -> None:
         """루프 스레드에서 — insert 된 스냅숏만큼 버퍼 앞을 지우고 통계를 더한다."""
         for attr, _fn, counter in self._DB_BUFS:
-            n = res[attr]
-            if n is None:
-                continue   # 실패: 버퍼(스냅숏 + 그 뒤 새 행)를 그대로 두고 다음 flush 에서 재시도
-            del getattr(self, attr)[: len(snap[attr])]
-            setattr(self, counter, getattr(self, counter) + n)
+            _ok, stored, keep = res[attr]
+            if keep is not None:
+                # 배치(= 버퍼 앞 len(스냅숏) 행) 자리를 남길 행으로 바꾼다. 그 뒤에 붙은 행은 그대로다.
+                getattr(self, attr)[: len(snap[attr])] = keep
+            # keep 이 None(순단)이면 버퍼(스냅숏 + 그 뒤 새 행)를 그대로 두고 다음 flush 에서 재시도한다.
+            setattr(self, counter, getattr(self, counter) + stored)
         self._apply_quote_events(len(snap["_qevent_buf"]), res["_qevent_buf"])
 
     def _flush(self) -> None:
