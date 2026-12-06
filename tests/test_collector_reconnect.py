@@ -86,3 +86,72 @@ def test_login_failure_is_still_a_failure():
     ws = FakeWS([json.dumps({"trnm": "LOGIN", "return_code": 1})])
     with pytest.raises(RuntimeError, match="LOGIN 실패"):
         asyncio.run(c._login_and_reg(ws, "1", ["005930"]))
+
+
+# ── DB 접속 타임아웃 (audit A-06·P2) ─────────────────────────────────────────
+# 수집기는 접속·재접속·insert 를 이벤트 루프에서 동기로 부른다. libpq 기본값(타임아웃 없음)이면
+# 호스트 불통 때 connect 가 ~127초, 반쯤 열린 소켓 위 insert 는 수 분 동안 루프를 막는다.
+import sys
+import types
+
+
+class _FakePsycopg2:
+    def __init__(self):
+        self.calls = []
+
+    def connect(self, dsn, **kwargs):
+        self.calls.append((dsn, kwargs))
+        return object()
+
+
+@pytest.fixture()
+def fake_pg(monkeypatch):
+    fake = _FakePsycopg2()
+    mod = types.ModuleType("psycopg2")
+    mod.connect = fake.connect
+    monkeypatch.setitem(sys.modules, "psycopg2", mod)
+    return fake
+
+
+def test_pg_connect_gets_timeout_and_keepalives(fake_pg):
+    from scalp_it.adapters.db import connect
+
+    connect("postgresql://u:p@db:5432/x")
+    dsn, kw = fake_pg.calls[-1]
+    assert dsn == "postgresql://u:p@db:5432/x"
+    assert kw["connect_timeout"] == 5
+    assert kw["keepalives"] == 1
+    assert {"keepalives_idle", "keepalives_interval", "keepalives_count"} <= set(kw)
+    assert "options" not in kw, "공유 connect 에 statement_timeout 을 걸면 연구 스크립트가 죽는다"
+
+
+def test_pg_connect_respects_timeout_already_in_dsn(fake_pg):
+    """kwargs 는 DSN 값을 덮어쓴다 — DSN 이 이미 준 값은 건드리지 않는다."""
+    from scalp_it.adapters.db import connect
+
+    connect("postgresql://u:p@db:5432/x?connect_timeout=2&keepalives_idle=60")
+    _dsn, kw = fake_pg.calls[-1]
+    assert "connect_timeout" not in kw
+    assert "keepalives_idle" not in kw
+    assert kw["keepalives"] == 1
+
+
+def test_env_dsn_path_also_gets_timeouts(fake_pg, monkeypatch):
+    """크론의 scalp-pair-detect 는 --dsn 없이 KR_QUANT_DB 로 붙는다 — 그 경로도 같은 옵션."""
+    from scalp_it.adapters.db import connect
+
+    monkeypatch.setenv("KR_QUANT_DB", "postgres://u:p@db:5432/x")
+    connect()
+    dsn, kw = fake_pg.calls[-1]
+    assert dsn == "postgres://u:p@db:5432/x"
+    assert kw["connect_timeout"] == 5
+
+
+def test_collector_reconnect_via_env_dsn_gets_timeouts(fake_pg, monkeypatch):
+    """수집기 재연결(dsn 미지정 → KR_QUANT_DB)도 타임아웃이 붙은 connect 를 탄다."""
+    monkeypatch.setenv("KR_QUANT_DB", "postgresql://u:p@db:5432/x")
+    c = C("tok", ["005930"], conn=None, log=lambda m: None)
+    assert c._reconnect_db() is True
+    dsn, kw = fake_pg.calls[-1]
+    assert dsn == "postgresql://u:p@db:5432/x"
+    assert kw["connect_timeout"] == 5 and kw["keepalives"] == 1
