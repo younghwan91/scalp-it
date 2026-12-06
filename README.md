@@ -130,6 +130,7 @@ python3 scripts/pair_daily_summary.py                        # 짝꿍 dry-run �
 | [`docs/TRADING_CRITERIA.md`](docs/TRADING_CRITERIA.md) | **여기부터** — 날짜별 결정과 현재 판정 상태 |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 데이터 흐름, 크론 시각표, 모듈 맵·호출 그래프, 외부 API·DB·환경변수 명세 |
 | [`AUDIT_MASTER.md`](AUDIT_MASTER.md) | 정적 코드 감사 결과와 심각도별 패치 로드맵 |
+| [`ROADMAP.md`](ROADMAP.md) | 감사 후속 처리 현황, 남은 작업(위치·완료 조건·이슈), 아키텍처 확장 방향, 소유자 결정 사항 |
 | [`AGENTS.md`](AGENTS.md) | 코딩 에이전트 작업 규칙(`CLAUDE.md`는 이 파일의 링크) |
 | [`docs/guide.md`](docs/guide.md) | DB 의존성, `krx-quant-core` 공통 코어 매핑 (운영표는 옛 내용 — 크론은 ARCHITECTURE.md를 봅니다) |
 | [`docs/PROMOTION_CHECKLIST.md`](docs/PROMOTION_CHECKLIST.md) | 실주문 재개 전 통과해야 하는 11개 게이트 |

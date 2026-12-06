@@ -92,6 +92,7 @@ python3 scripts/pair_daily_summary.py                        # Daily pair dry-ru
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Data flow, cron timeline, module map, external API/DB/env-var specs (Korean) |
 | [`AUDIT_MASTER.md`](AUDIT_MASTER.md) | Static code audit and prioritised patch roadmap (Korean) |
+| [`ROADMAP.md`](ROADMAP.md) | Audit follow-up status, remaining work (location, acceptance criteria, issues), architecture direction, owner decisions (Korean) |
 | [`docs/guide.en.md`](docs/guide.en.md) | DB dependency, `krx-quant-core` symbol mapping (ops tables are outdated; see ARCHITECTURE.md) |
 | [`docs/TRADING_CRITERIA.md`](docs/TRADING_CRITERIA.md) | **Start here** — Chronological decisions and current verdict status |
 | [`docs/PROMOTION_CHECKLIST.md`](docs/PROMOTION_CHECKLIST.md) | 11 gates required before resuming live orders |
