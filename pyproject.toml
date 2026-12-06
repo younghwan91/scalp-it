@@ -55,5 +55,22 @@ packages = ["src/scalp_it"]
 line-length = 100
 target-version = "py310"
 
+# 타입 검사는 작고 주석이 잘 달린 모듈 허용 목록만 본다(CI `typecheck` 잡, main push 에서도 돈다).
+# 목록 밖 모듈은 import 를 따라가되 오류를 보고하지 않는다(follow_imports = "silent").
+# 모듈을 늘릴 때는 그 모듈이 CI 에서 초록인지 PR 로 먼저 확인한다 — main 이 빨가면 07:50 배포 게이트가 멈춘다.
+[tool.mypy]
+python_version = "3.11"
+files = [
+    "src/scalp_it/ticksize.py",
+    "src/scalp_it/labels.py",
+    "src/scalp_it/journal.py",
+    "src/scalp_it/market_regime.py",
+    "src/scalp_it/regular_session.py",
+    "src/scalp_it/realtime/alerts.py",
+]
+ignore_missing_imports = true
+follow_imports = "silent"
+warn_unused_configs = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

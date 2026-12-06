@@ -1,0 +1,52 @@
+# 품질 검사 묶음. CI 의 `hygiene` 잡이 PR 의 바뀐 파일에만 돌린다.
+#
+# `pre-commit install` 은 쓰지 않는다 — 이 레포는 core.hooksPath=.githooks(커밋 신원 훅)라
+# pre-commit 이 설치를 거부한다. 손으로 돌릴 때:
+#   uvx pre-commit@4.2.0 run --from-ref origin/main --to-ref HEAD   # 브랜치에서 바뀐 파일
+#   uvx pre-commit@4.2.0 run --files <파일...>
+#
+# 잠긴 사전등록 문서·*.lock·연구 원장(RUNS.jsonl·TRIALS.jsonl·OOS.json)은 어떤 훅도 고치지 않게
+# 전역 exclude 로 뺀다(한 바이트만 바뀌어도 sha256 잠금이 깨진다). 생성물 HTML 도 뺀다.
+exclude: |
+  (?x)^(
+    .*\.lock|
+    research/.*/(RUNS|TRIALS)\.jsonl|
+    research/runs/.*/OOS\.json|
+    docs/research/.*-preregistration.*\.md|
+    docs/process/.*\.html
+  )$
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        # --enforce-all: CI 에서는 스테이징이 없어서 이게 없으면 아무것도 안 본다.
+        args: [--maxkb=1024, --enforce-all]
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+
+  - repo: local
+    hooks:
+      # 버전은 uv.lock 의 ruff(dev extra)를 따른다.
+      - id: ruff
+        name: ruff check
+        language: system
+        entry: uv run --extra dev ruff check
+        types: [python]
+
+      # 데이터는 커밋하지 않는다(.gitignore). 예외: 연구 원장(RUNS.jsonl·TRIALS.jsonl — 전역 exclude 로
+      # 이미 빠짐)과 추적 중인 감지기 설정 data/pair_watchlist.json.
+      - id: no-data-files
+        name: 데이터 파일 커밋 금지 (data/, csv, parquet, jsonl, db, xlsx)
+        language: fail
+        entry: |
+          데이터 파일은 커밋하지 않는다(.gitignore 의 "데이터는 절대 커밋하지 않는다").
+          연구 원장(research/**/RUNS.jsonl·TRIALS.jsonl)만 예외다.
+        files: '^(data/.*|.*\.(csv|parquet|jsonl|db|sqlite|xlsx|xls))$'
+        exclude: '^data/pair_watchlist\.json$'
