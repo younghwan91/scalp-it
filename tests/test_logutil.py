@@ -12,7 +12,7 @@ from pathlib import Path
 
 from scalp_it.realtime.logutil import log_exc, log_line, stamp
 
-FIXED = datetime(2026, 12, 7, 9, 5, 7, 42_999)  # 42.999ms → .042 (버림)
+FIXED = datetime(2026, 12, 7, 9, 5, 7, 42_999)  # noqa: DTZ001 — KST naive. 42.999ms → .042(버림)
 STAMP_RE = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d{3} ")
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,7 +26,7 @@ def test_stamp_format_with_fixed_clock():
 
 
 def test_stamp_pads_milliseconds():
-    t = datetime(2026, 12, 7, 15, 0, 0, 5_000)
+    t = datetime(2026, 12, 7, 15, 0, 0, 5_000)  # noqa: DTZ001
     assert stamp("m", now=lambda: t) == "15:00:00.005 m"
 
 
