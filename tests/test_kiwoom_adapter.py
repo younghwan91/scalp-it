@@ -389,6 +389,29 @@ def test_issue_token_nonzero_return_code_raises_with_message():
         _make(handler).issue_token()
 
 
+def test_issue_token_http_502_html_raises_kiwoom_error():
+    """게이트웨이 502 HTML 본문 → JSONDecodeError 가 아니라 KiwoomError (감사 A-01).
+
+    호출부가 KiwoomError 계열로 실패를 판단하므로, 상태 코드를 보기 전에 .json() 을
+    부르면 예외 종류가 달라져 프로세스가 죽었다.
+    """
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text="<html><body>502 Bad Gateway</body></html>")
+
+    client = _make(handler)
+    with pytest.raises(KiwoomError, match="HTTP 502"):
+        client.issue_token()
+    assert client._token is None
+
+
+def test_issue_token_non_json_200_raises_kiwoom_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>maintenance</html>")
+
+    with pytest.raises(KiwoomError, match="JSON"):
+        _make(handler).issue_token()
+
+
 # ------------------------------------------------------------------ fetch_rank_rows/fetch_program_rows → kiwoom_client 위임
 
 

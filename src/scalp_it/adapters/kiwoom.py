@@ -281,7 +281,16 @@ class KiwoomClient:
                 "secretkey": self._secretkey,
             },
         )
-        payload = response.json()
+        # 상태 코드를 먼저 본다 — 게이트웨이 502 는 HTML 본문이라 .json() 이 JSONDecodeError 를
+        # 던지고, 호출부가 KiwoomError 만 잡으면 그대로 프로세스가 죽는다(감사 A-01).
+        if response.status_code >= 400:
+            raise KiwoomError(
+                f"토큰 발급 실패: HTTP {response.status_code} {response.text[:200]!r}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise KiwoomError(f"토큰 발급: 응답이 JSON 이 아니다: {response.text[:200]!r}") from exc
         _raise_on_return_code(payload, "토큰 발급")
         token = str(payload.get("token") or "").strip()
         if not token:
