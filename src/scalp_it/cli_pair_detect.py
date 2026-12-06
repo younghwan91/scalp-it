@@ -33,7 +33,7 @@ import inspect
 import signal
 import sys
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime
 from datetime import time as dtime
 from pathlib import Path
@@ -41,6 +41,7 @@ from typing import Any
 
 from .intraday.store import _placeholder, connect, is_postgres
 from .realtime.alerts import AlertBus, build_default_bus
+from .realtime.logutil import log_exc, log_line
 from .realtime.order_executor import OrderExecutor
 from .realtime.pair_detector import (
     DEFAULT_WATCHLIST,
@@ -284,7 +285,8 @@ def build_universe_inputs(args: argparse.Namespace) -> dict[str, Any]:
         # 크론) 최신 날짜와 대조한다 — 어긋나면 정문이 경고를 찍고, 기준가는 아래 session=today 로
         # 실제 직전 거래일 분봉 종가에서 구한다(지표는 일봉이 있는 날까지).
         try:
-            from .regular_session import _day, previous_session as regular_previous_session
+            from .regular_session import _day
+            from .regular_session import previous_session as regular_previous_session
 
             actual = regular_previous_session(conn, today)
             if actual is not None and _day(actual) != _day(prev):
@@ -1119,7 +1121,7 @@ async def _watch_breaking_materials(
                            f"{len(rejected)}종목: "
                            f"{', '.join(rejected[:5])}")
         except Exception as exc:  # noqa: BLE001 — 감시 실패로 수집을 죽이지 않는다
-            print(f"[돌발재료][경보] 감시 중 예외(계속): {exc}", file=sys.stderr)
+            log_exc(f"[돌발재료][경보] 감시 중 예외(계속): {exc}")
 
 
 def _drain_leader_events(detector: PairDetector, guard: RiskGuard | None,
@@ -1281,7 +1283,7 @@ def build_order_executor(
                          partial_exit_after_s=args.partial_exit_after,
                          pyramid_arms=tuple(sorted(args.pyramid_arm or ())),
                          pyramid_add_qty=args.pyramid_add_qty,
-                         notice=lambda s: print(s, flush=True),
+                         notice=log_line,   # 시각 접두(A-13)
                          # 장부는 **실발주일 때만** — dry-run 모의 체결이 실계좌 journal 처럼
                          # data/positions 에 쌓이면 사후 대사가 거짓 포지션을 본다.
                          book=_open_position_book() if real else None)
@@ -1354,10 +1356,48 @@ def _connect_order_client(args: argparse.Namespace, guard: Any) -> tuple[Any, An
         print(f"[주문] 계좌/잔고 조회 실패 → 안전상 주문 실행기 비활성(fail-closed): {exc}",
               file=sys.stderr)
         return None, ()
-    # 매수 직전 잔고 가드·체결 확인이 on_frame 안에서 REST 를 타지 않게 백그라운드로 갱신한다
-    # (감사 A-07). 스냅샷이 묵거나 실패하면 가드는 매수를 거부한다(fail-closed).
-    client.start_holdings_refresher()
     return client, held
+
+
+#: 이 시각(HHMM) 전에는 신규 진입이 없다고 보고 잔고를 느리게 갱신한다. 09:00 개장 1분 전부터
+#: 빠르게 돌려 첫 신호 때 스냅샷이 신선하게 한다.
+_ENTRY_WINDOW_OPEN_HHMM = "0859"
+
+
+def _entries_possible(args: argparse.Namespace, guard: RiskGuard | None,
+                      now: Callable[[], datetime] | None = None) -> Callable[[], bool]:
+    """신규 매수가 날 수 있는 구간인가 — 잔고 갱신 주기(빠름/느림)를 고르는 술어.
+
+    개장 직전(08:59) 이후, ``--no-entry-after`` 전, 킬스위치 미발동일 때만 True. 판정이
+    틀려도 안전은 그대로다 — 느린 구간에 매수 신호가 오면 묵은 스냅샷으로 가드가 거부하고
+    즉시 갱신을 요청한다(fail-closed).
+    """
+    from .realtime.leader_scan import past_cutoff
+
+    clock = now or datetime.now
+
+    def active() -> bool:
+        hhmm = clock().strftime("%H%M")
+        if hhmm < _ENTRY_WINDOW_OPEN_HHMM:
+            return False
+        if args.no_entry_after.strip() and past_cutoff(hhmm, args.no_entry_after):
+            return False
+        return not (guard is not None and guard.killed)
+
+    return active
+
+
+def _start_background(bus: AlertBus, executor: OrderExecutor | None,
+                      args: argparse.Namespace, guard: RiskGuard | None) -> None:
+    """매수 직전 잔고 가드·체결 확인이 on_frame 안에서 REST 를 타지 않게 백그라운드 갱신을 켠다.
+
+    (감사 A-07) 스냅샷이 없거나 묵으면 가드는 매수를 거부한다(fail-closed). 갱신 실패 연속·
+    복구·스레드 종료는 ``bus.notice`` 로 알린다(웹훅 통지 줄은 버리지 않는다).
+    """
+    start = getattr(getattr(executor, "_client", None), "start_holdings_refresher", None)
+    if not callable(start):
+        return
+    start(active=_entries_possible(args, guard), notice=bus.notice)
 
 
 def _stop_background(bus: AlertBus, executor: OrderExecutor | None) -> None:
@@ -1365,13 +1405,13 @@ def _stop_background(bus: AlertBus, executor: OrderExecutor | None) -> None:
     try:
         bus.close()
     except Exception as exc:  # noqa: BLE001 — 종료 정리 실패가 요약 출력을 막으면 안 된다
-        print(f"[알림] 종료 정리 실패: {exc}", file=sys.stderr, flush=True)
+        log_line(f"[알림] 종료 정리 실패: {exc}", file=sys.stderr)
     stop = getattr(getattr(executor, "_client", None), "stop_holdings_refresher", None)
     if callable(stop):
         try:
             stop()
         except Exception as exc:  # noqa: BLE001
-            print(f"[주문] 잔고 갱신 스레드 정리 실패: {exc}", file=sys.stderr, flush=True)
+            log_line(f"[주문] 잔고 갱신 스레드 정리 실패: {exc}", file=sys.stderr)
 
 
 def build_poslog(args: argparse.Namespace, guard: RiskGuard | None) -> PositionLogSink | None:
@@ -1412,6 +1452,7 @@ def run_realtime(args: argparse.Namespace, conn: Any, detector: PairDetector,
     bus = build_default_bus(log_path=args.log, bell=args.bell,
                             discord=not args.no_discord, dry_run=args.dry_run)
     poslog = build_poslog(args, guard)
+    _start_background(bus, executor, args, guard)
     # 워밍업: 최근 lookback 초의 틱을 먼저 먹여 롤링 창을 채운다.
     now = datetime.now()  # noqa: DTZ005 — KST 로컬
     warm_since = now.timestamp() - args.lookback
@@ -1438,20 +1479,20 @@ def run_realtime(args: argparse.Namespace, conn: Any, detector: PairDetector,
             except KeyboardInterrupt:
                 raise
             except Exception as exc:  # noqa: BLE001 — N-2: 한 틱배치 오류로 감지 루프 죽지 않게
-                print(f"[감지][경보] 틱 처리 중 예외 — 루프 계속: {exc}",
-                      file=sys.stderr, flush=True)
+                log_exc(f"[감지][경보] 틱 처리 중 예외 — 루프 계속: {exc}")
             if deadline is not None and datetime.now() >= deadline:  # noqa: DTZ005
                 break
             time.sleep(args.poll_interval)
     except KeyboardInterrupt:
         print("\n중단.", file=sys.stderr)
+    finally:
+        _stop_background(bus, executor)   # 예외로 빠져도 웹훅 큐를 비우고 갱신 스레드를 멈춘다
     if guard is not None:
         guard.flush_expired(datetime.now())  # noqa: DTZ005
         print(guard.status_line(), flush=True)
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
         print(executor.summary(), flush=True)
-    _stop_background(bus, executor)
     print(f"누적 알림 {bus.count}건.", flush=True)
     return 0
 
@@ -1535,6 +1576,7 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     bus = build_default_bus(log_path=args.log, bell=args.bell,
                             discord=not args.no_discord, dry_run=args.dry_run)
     poslog = build_poslog(args, guard)
+    _start_background(bus, executor, args, guard)
 
     # 전용 키 우선 — 없으면 기본 키(그 경우 tick-collect 를 대체해야 함).
     keys = KiwoomSettings.from_env()
@@ -1623,8 +1665,7 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
                 _drain_filtered(detector, bus)
                 _drain_price_anomalies(detector, bus)
         except Exception as exc:  # noqa: BLE001 — 프레임 오류로 소켓 감지 죽지 않게
-            print(f"[감지][경보] 프레임 처리 중 예외 — 소켓 루프 계속: {exc}",
-                  file=sys.stderr, flush=True)
+            log_exc(f"[감지][경보] 프레임 처리 중 예외 — 소켓 루프 계속: {exc}")
 
     spool_base = args.spool_dir or None
     collector_a = KiwoomRealtimeCollector(
@@ -1638,7 +1679,7 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
             token2, codes_b, conn=conn2, dsn=(args.dsn if store else None),
             types=types, url=url, store=store, trade_date=trade_date,
             on_frame=on_frame, flush_interval=args.flush_interval,
-            log=lambda m: print(f"[key2]{m}", flush=True),
+            log=lambda m: log_line(f"[key2]{m}"),
             spool_dir=f"{spool_base}/b" if spool_base else None,
         )
         collector = DualKeyCollector(collector_a, collector_b)
@@ -1701,6 +1742,7 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     try:
         asyncio.run(_main())
     finally:
+        _stop_background(bus, executor)   # 크래시여도 웹훅 큐를 비우고 갱신 스레드를 멈춘다
         if conn is not None:
             conn.close()
         if conn2 is not None:
@@ -1708,7 +1750,6 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
         print(executor.summary(), file=sys.stderr, flush=True)
-    _stop_background(bus, executor)
     if rl_shadow is not None:
         try:
             rl_shadow.stop()
@@ -1793,7 +1834,6 @@ def _build_rl_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any, s
         import json
 
         import numpy as np
-
         from krx_quant_core.backtest import lob
 
         from .realtime.rl_shadow import PolicyWeights, RLShadow
@@ -1811,7 +1851,7 @@ def _build_rl_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any, s
             # core 증분 커널(v2)이 아직 없으면 백테스트 함수를 창으로 다시 돌린다 — 값은 정의상 같고, 대신 무겁다.
             from .realtime.window_kernel import WindowKernelStream
 
-            def stream_cls(code: str = "", _day=trade_date.isoformat()):
+            def stream_cls(code: str = "", _day=trade_date.isoformat()):  # noqa: B008
                 return _WindowAdapter(WindowKernelStream(code or "?", day=_day))
         else:
             v2 = getattr(lob, "SecondFeatureStreamV2", None)

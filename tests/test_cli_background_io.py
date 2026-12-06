@@ -6,6 +6,8 @@
 import pytest
 
 from scalp_it.cli_pair_detect import (
+    _entries_possible,
+    _start_background,
     _stop_background,
     build_order_executor,
     build_parser,
@@ -25,7 +27,8 @@ def order_args(monkeypatch, tmp_path):
     return args
 
 
-def test_executor_startup_starts_holdings_refresher(order_args, monkeypatch):
+def test_executor_startup_does_not_poll_before_bus_exists(order_args, monkeypatch):
+    """실행기 생성(_main)은 갱신을 켜지 않는다 — 통지 경로(bus)가 생긴 run_* 에서 켠다."""
     from scalp_it.adapters.kiwoom_order import KiwoomOrderClient
 
     started: list[bool] = []
@@ -37,32 +40,59 @@ def test_executor_startup_starts_holdings_refresher(order_args, monkeypatch):
     ex = build_order_executor(order_args, resolve_pairs(order_args))
 
     assert ex is not None
-    assert started == [True]
-
-
-def test_failed_startup_does_not_start_refresher(order_args, monkeypatch):
-    """계좌 조회가 실패해 실행기를 끄면 갱신 스레드도 띄우지 않는다."""
-    import httpx
-
-    from scalp_it.adapters.kiwoom_order import KiwoomOrderClient
-
-    started: list[bool] = []
-
-    def boom(self):
-        raise httpx.ReadTimeout("timed out")
-
-    monkeypatch.setattr(KiwoomOrderClient, "account_number", boom)
-    monkeypatch.setattr(KiwoomOrderClient, "start_holdings_refresher",
-                        lambda self, *a, **k: started.append(True))
-
-    assert build_order_executor(order_args, resolve_pairs(order_args)) is None
     assert started == []
+
+
+def test_start_background_passes_predicate_and_bus_notice(order_args):
+    calls: list[dict] = []
+
+    class _C:
+        def start_holdings_refresher(self, **kw):
+            calls.append(kw)
+
+    bus = _Bus()
+    _start_background(bus, _Executor(_C()), order_args, None)
+    assert len(calls) == 1
+    assert calls[0]["notice"] == bus.notice
+    assert callable(calls[0]["active"])
+    _start_background(bus, None, order_args, None)              # 실행기 없음 — 조용히 넘어간다
+    _start_background(bus, _Executor(object()), order_args, None)
+    assert len(calls) == 1
+
+
+class _Guard:
+    killed = False
+
+
+@pytest.mark.parametrize(
+    ("hhmm", "cutoff", "killed", "want"),
+    [
+        ("0850", "", False, False),      # 장 전 — 느리게
+        ("0859", "", False, True),       # 개장 1분 전부터 빠르게
+        ("1000", "", False, True),
+        ("1000", "1300", False, True),
+        ("1330", "1300", False, False),  # 진입 마감 뒤
+        ("1000", "", True, False),       # 킬스위치 발동
+    ],
+)
+def test_entries_possible_predicate(order_args, hhmm, cutoff, killed, want):
+    from datetime import datetime
+
+    order_args.no_entry_after = cutoff
+    guard = _Guard()
+    guard.killed = killed
+    now = datetime(2026, 12, 7, int(hhmm[:2]), int(hhmm[2:]))
+    assert _entries_possible(order_args, guard, now=lambda: now)() is want
 
 
 class _Bus:
     def __init__(self, fail: bool = False):
         self.closed = 0
         self.fail = fail
+        self.notes: list[str] = []
+
+    def notice(self, text: str) -> None:
+        self.notes.append(text)
 
     def close(self):
         self.closed += 1

@@ -49,7 +49,9 @@ def test_emit_never_blocks_on_slow_webhook():
     assert snd.threads[0] == "discord-webhook"     # 호출 스레드가 아니라 전송 스레드
     snd.gate.set()
     sink.close()
-    assert snd.sent == ["a0", "a1", "a2", "a3", "a4", "배너"]
+    # 통지는 알림보다 먼저 나갈 수 있다(우선 줄). 알림끼리는 순서를 지킨다.
+    assert sorted(snd.sent) == sorted(["a0", "a1", "a2", "a3", "a4", "배너"])
+    assert [s for s in snd.sent if s.startswith("a")] == ["a0", "a1", "a2", "a3", "a4"]
     assert sink.dropped == 0
 
 
@@ -145,3 +147,30 @@ def test_alert_bus_close_closes_sinks(tmp_path):
     bus.notice("hi")
     bus.close()                                    # LogFileSink 엔 close 가 없어도 된다
     assert sent == ["hi"]
+
+
+def test_notices_are_never_dropped_and_go_first():
+    """킬스위치 배너 같은 통지는 알림 줄이 넘쳐도 버리지 않고 먼저 보낸다."""
+    snd = SlowSender()
+    sink = DiscordSink(URL, sender=snd, max_queue=1)
+    sink.emit(_Alert("first"))
+    assert snd.in_flight.wait(5)
+    for i in range(5):
+        sink.emit(_Alert(f"a{i}"))
+        sink.notice(f"n{i}")
+    assert sink.dropped == 4                       # 알림만 버렸다(마지막 a4 만 남음)
+    snd.gate.set()
+    sink.close()
+    assert snd.sent == ["first", "n0", "n1", "n2", "n3", "n4", "a4"]
+
+
+def test_close_is_idempotent_and_registered_atexit(monkeypatch):
+    registered: list = []
+    monkeypatch.setattr(alerts.atexit, "register", registered.append)
+    sent: list[str] = []
+    sink = DiscordSink(URL, sender=sent.append)
+    sink.emit(_Alert("x"))
+    assert registered == [sink.close]              # 비정상 종료에도 큐를 비운다
+    sink.close()
+    sink.close()
+    assert sent == ["x"]
