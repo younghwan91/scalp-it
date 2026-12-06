@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "scalp-it"
 version = "0.1.0"
-description = "한국 주식 2~8주 스윙 후보 리서치 툴 — 뉴스 재료 강도 + 수급 확증"
+description = "국장 일중 틱·호가 수집, 짝꿍 감지기(dry-run), 사전등록 단타 연구"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
