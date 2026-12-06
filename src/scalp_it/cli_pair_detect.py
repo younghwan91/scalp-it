@@ -1330,11 +1330,17 @@ def _connect_order_client(args: argparse.Namespace, guard: Any) -> tuple[Any, An
         print(f"[주문] 보유 종목 차단 목록 없음 → 주문 실행기 비활성(fail-closed): {exc}",
               file=sys.stderr)
         return None, ()
+    except _rest_failures() as exc:
+        print(f"[주문] 주문 클라이언트 생성 실패 → 주문 실행기 비활성(fail-closed): {exc}",
+              file=sys.stderr)
+        return None, ()
     # 계좌 자동조회 + 실시간 보유 병합(fail-closed): 실패하면 주문 실행기를 끈다.
+    # KiwoomError 만 잡으면 REST 타임아웃·502(HTML) 가 _main 까지 올라가 수집기 기동이
+    # 통째로 죽는다(감사 A-02) — 끄는 건 실행기뿐이어야 한다.
     try:
         client.account_number()
         held = client.refresh_blocklist_from_account()
-    except KiwoomError as exc:
+    except _rest_failures() as exc:
         print(f"[주문] 계좌/잔고 조회 실패 → 안전상 주문 실행기 비활성(fail-closed): {exc}",
               file=sys.stderr)
         return None, ()
@@ -1422,6 +1428,35 @@ def run_realtime(args: argparse.Namespace, conn: Any, detector: PairDetector,
     return 0
 
 
+def _rest_failures() -> tuple[type[BaseException], ...]:
+    """키움 REST 한 번이 실패할 때 나올 수 있는 예외 전부.
+
+    return_code≠0(``KiwoomError``), 네트워크·타임아웃(``httpx.HTTPError``), JSON 아닌
+    본문(``ValueError``), 응답 키 누락(``KeyError``) — ``kiwoom_order._preorder_holdings_guard``
+    와 같은 집합이다. 선택 기능(보조 키·주문 실행기)의 기동은 이걸 다 잡아야 수집까지
+    같이 죽지 않는다(감사 A-01·A-02).
+    """
+    import httpx
+
+    from .adapters.kiwoom import KiwoomError
+
+    return (KiwoomError, httpx.HTTPError, ValueError, KeyError)
+
+
+def _secondary_token(client_cls: Any, key2: str, secret2: str) -> str | None:
+    """보조 앱키(KIWOOM_APP_KEY_2) 토큰. 실패하면 경고만 남기고 ``None`` — 단일 키로 강등.
+
+    보조 키는 정원을 늘리는 선택 기능이다. 그 키만 만료·레이트리밋인 날 여기서 예외가
+    올라가면 재시작 루프가 매번 같은 곳에서 죽어, 주 키로 할 수 있던 수집·감지까지 0이 된다.
+    """
+    try:
+        return client_cls(key2, secret2).token
+    except _rest_failures() as exc:
+        print(f"[경보] 보조 앱키(KIWOOM_APP_KEY_2) 토큰 발급 실패 → 단일 키로 진행: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+
+
 def run_live(args: argparse.Namespace, detector: PairDetector,
              guard: RiskGuard | None, executor: OrderExecutor | None = None) -> int:
     """소켓 직결 모드(실전 주경로) — 수집 데몬과 한 프로세스로, 틱 도착 즉시 판정.
@@ -1498,8 +1533,10 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     secret2 = os.environ.get("KIWOOM_APP_SECRET_2", "").strip()
     dual_key = bool(key2 and secret2)
 
-    token = KiwoomClient(appkey, secret).token
-    token2 = KiwoomClient(key2, secret2).token if dual_key else None
+    token = KiwoomClient(appkey, secret).token          # 주 키 실패는 런처 재시작 루프가 흡수
+    token2 = _secondary_token(KiwoomClient, key2, secret2) if dual_key else None
+    # 보조 키가 실패했으면 이 아래(DB 커넥션·정원·구독 분할·DualKeyCollector)는 전부 단일 키로 간다.
+    dual_key = token2 is not None
 
     conn = None
     conn2 = None
