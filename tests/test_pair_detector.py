@@ -1338,3 +1338,73 @@ def test_notice_records_the_day(tmp_path):
     record = json.loads(log.read_text(encoding="utf-8").strip())
     assert record["notice"].startswith("[09:00:00]")
     assert record["day"] == date.today().isoformat()  # noqa: DTZ011 — 싱크와 같은 시계
+
+
+# ------------------------------------------- 진입 지정가: 호가 격자·상한가 (A-05)
+
+def _entry_alert(price, **cfg_kw):
+    """후속이 ``price`` 에 머문 채 대장이 서지 — ``entry_ticks_up`` 진입가를 본다."""
+    prev_close = cfg_kw.pop("prev_close", None)
+    cfg_kw.setdefault("min_sl_ticks", 0.0)
+    cfg_kw.setdefault("cosurge_min", 0.0)
+    cfg_kw.setdefault("entry_ticks_up", 2)
+    det = PairDetector([PAIR], DetectorConfig(**cfg_kw), prev_close=prev_close)
+    alerts = _base_timeline(det, fol60=price, fol30=price, fol_now=price,
+                            fol_bid=price)
+    assert len(alerts) == 1
+    return alerts[0]
+
+
+@pytest.mark.parametrize(("cur", "expected"), [
+    (1_999.0, 2_005.0),     # 1,999 → 2,000(1원) → 2,005(5원). 예전 식은 2,001
+    (4_995.0, 5_010.0),     # 4,995 → 5,000(5원) → 5,010(10원). 예전 식은 5,005
+    (19_990.0, 20_050.0),   # 19,990 → 20,000(10원) → 20,050(50원). 예전 식은 20,010
+    (49_950.0, 50_100.0),   # 49,950 → 50,000(50원) → 50,100(100원). 예전 식은 50,050
+    (10_000.0, 10_020.0),   # 경계를 안 넘으면 종전과 같다
+])
+def test_entry_ticks_up_steps_across_band_boundaries(cur, expected):
+    """가격대 경계를 넘을 때 한 칸씩 올려 호가 격자 위에 남는다."""
+    from krx_quant_core.market.ticks import is_tick_valid
+
+    a = _entry_alert(cur)
+    assert a.entry == expected
+    assert is_tick_valid(a.entry)
+    assert is_tick_valid(round(a.entry))         # 실행기가 round() 해도 격자 위
+
+
+def test_entry_ticks_up_capped_at_limit_up():
+    """상한가−1틱에서 2틱 위는 상한가 위다 — 낼 수 없는 주문이라 상한가로 자른다."""
+    from krx_quant_core.market.ticks import is_tick_valid
+
+    # 전일종가 10,000 → 상한가 13,000. 12,990 은 상한가 한 틱 아래.
+    a = _entry_alert(12_990.0, prev_close={PAIR.follower: 10_000})
+    assert a.entry == 13_000.0
+    assert is_tick_valid(a.entry)
+
+
+def test_entry_ticks_up_not_capped_without_base_price():
+    """전일종가를 모르면 상한가도 모르니 자르지 않는다(억지 추정 금지)."""
+    a = _entry_alert(12_990.0)
+    assert a.entry == 13_010.0
+
+
+def test_entry_limit_price_helper_grid_and_cap():
+    """도우미 자체 — 모든 결과가 유효 호가이고 상한가를 넘지 않는다."""
+    from krx_quant_core.market.limits import limit_up_price
+    from krx_quant_core.market.ticks import is_tick_valid
+
+    from scalp_it.realtime.pair_detector import entry_limit_price
+
+    assert entry_limit_price(4_999.0, 2, None) == 5_010.0   # 격자 밖 입력은 내림 후 이동
+    assert entry_limit_price(1_999.0, 0, None) == 1_999.0
+    # 현재가가 상한가보다 위면 그 상한가가 틀린 것 — 현재가 아래로 자르지 않는다.
+    assert entry_limit_price(13_100.0, 2, 13_000.0) == 13_120.0
+    for prev in (539, 1_540, 3_850, 15_400, 38_500, 154_000, 385_000):
+        limit = limit_up_price(prev)
+        px = float(prev)
+        while px < limit:
+            for n in (1, 2, 3):
+                e = entry_limit_price(px, n, limit)
+                assert is_tick_valid(e), (prev, px, n, e)
+                assert px < e <= limit, (prev, px, n, e)
+            px = float(entry_limit_price(px, 1, None))
