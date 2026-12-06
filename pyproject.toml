@@ -67,7 +67,6 @@ files = [
     "src/scalp_it/journal.py",
     "src/scalp_it/market_regime.py",
     "src/scalp_it/regular_session.py",
-    "src/scalp_it/realtime/alerts.py",
 ]
 ignore_missing_imports = true
 follow_imports = "silent"
