@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..settings import CollectorSettings, DatabaseSettings
+from .schemas import QuoteEventRow, QuoteRow, TickRow, ViRow
 
 WS_URL = "wss://api.kiwoom.com:10000/api/dostk/websocket"
 WS_URL_MOCK = "wss://mockapi.kiwoom.com:10000/api/dostk/websocket"
@@ -178,7 +179,7 @@ class SeqAssigner:
 
 def parse_tick_values(
     code: str, values: dict, trade_date: date, seq_assigner: SeqAssigner
-) -> dict | None:
+) -> TickRow | None:
     """0B ``values`` 한 건을 ``ticks`` 행으로. 체결시각을 못 읽으면 None."""
     ts = _parse_hhmmss(values.get(FID_TRADE_TIME), trade_date)
     if ts is None:
@@ -199,7 +200,7 @@ def parse_tick_values(
     }
 
 
-def parse_quote_values(code: str, values: dict, trade_date: date) -> dict | None:
+def parse_quote_values(code: str, values: dict, trade_date: date) -> QuoteRow | None:
     """0D ``values`` 한 건을 ``quotes`` 행으로. 호가시각을 못 읽으면 None."""
     ts = _parse_hhmmss(values.get(FID_QUOTE_TIME), trade_date)
     if ts is None:
@@ -260,7 +261,7 @@ def _first_int(*values: Any) -> int | None:
 
 def parse_vi_values(
     code: str, values: dict, trade_date: date, received_at: datetime | None = None
-) -> dict | None:
+) -> ViRow | None:
     """1h ``values`` 한 건을 ``vi_events`` 행으로.
 
     발동시각(FID 1223)을 못 읽으면 ``received_at`` (수신 시각)으로 대체한다. 둘 다
@@ -295,7 +296,7 @@ def parse_real_message(
     seq_assigner: SeqAssigner,
     received_at: datetime | None = None,
     quote_seq: SeqAssigner | None = None,
-) -> tuple[list[dict], list[dict], list[dict]]:
+) -> tuple[list[TickRow], list[QuoteRow], list[ViRow]]:
     """REAL 프레임(문자열 또는 dict)을 ``(ticks, quotes, vi_events)`` 로 파싱한다.
 
     REAL 이 아니거나 data 가 없으면 빈 세 리스트. 알 수 없는 type 은 무시한다.
@@ -308,9 +309,9 @@ def parse_real_message(
     msg = json.loads(message) if isinstance(message, (str, bytes)) else message
     if not isinstance(msg, dict) or msg.get("trnm") != "REAL":
         return [], [], []
-    ticks: list[dict] = []
-    quotes: list[dict] = []
-    vis: list[dict] = []
+    ticks: list[TickRow] = []
+    quotes: list[QuoteRow] = []
+    vis: list[ViRow] = []
     for item in msg.get("data") or []:
         if not isinstance(item, dict):
             continue
@@ -497,11 +498,11 @@ class KiwoomRealtimeCollector:
             quote_events = CollectorSettings.from_env().quote_events
         self._quote_events_on = bool(quote_events)
         self._qseq = SeqAssigner()
-        self._qevent_buf: list[dict] = []
+        self._qevent_buf: list[QuoteEventRow] = []
         self._qevent_failures = 0
-        self._tick_buf: list[dict] = []
-        self._quote_buf: list[dict] = []
-        self._vi_buf: list[dict] = []
+        self._tick_buf: list[TickRow] = []
+        self._quote_buf: list[QuoteRow] = []
+        self._vi_buf: list[ViRow] = []
         self._stop = asyncio.Event()
 
         # DB 순단이 "프로세스 생존 중"이면 위 버퍼 재시도로 충분하지만, 그동안
