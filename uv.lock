@@ -154,17 +154,18 @@ wheels = [
 
 [[package]]
 name = "krx-news-client"
-version = "0.4.0"
+version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "httpx" },
     { name = "lxml" },
     { name = "pydantic" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f1/43/639ecbebb55228be983575a9a62e0a5dc9b55a0fdfdbdcc1797f40dcec44/krx_news_client-0.4.0.tar.gz", hash = "sha256:853dcf2b92fa8b62db5ff2d333be20a68d3e6ff08c53e72702a57205b9e7be9e", size = 64089, upload-time = "2026-09-15T12:33:21.643Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3d/7c/6c0d35ad6a7c22f3b7b5e6e586d4d90c29461c82e029e478299773d937c4/krx_news_client-0.7.0.tar.gz", hash = "sha256:a657bf5addbc75f33883f3edc688db073dada48e1e5eb99a674c8a546c342bef", size = 1280211, upload-time = "2026-12-06T17:14:49.388Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9a/47/12c0c98f041d77111fe2185ea839049baf0a5e1f6aa8ea7e7e8090d7f471/krx_news_client-0.4.0-py3-none-any.whl", hash = "sha256:3dbb785318f55389f56c4fef24b66907582e0327d5ddf2ccc8847e7775b6b4b6", size = 30284, upload-time = "2026-09-15T12:33:20.407Z" },
+    { url = "https://files.pythonhosted.org/packages/29/4c/5edb028748c4bdc1a3768adafc18e6777ea43f3afe42ac0b85f719ed6150/krx_news_client-0.7.0-py3-none-any.whl", hash = "sha256:7c7061c2429c6baa10ab19a9fa057fbbbf9c16152f1498a34629a104e377a5b0", size = 102643, upload-time = "2026-12-06T17:14:48.146Z" },
 ]
 
 [[package]]
