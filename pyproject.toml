@@ -59,7 +59,8 @@ target-version = "py310"
 # 목록 밖 모듈은 import 를 따라가되 오류를 보고하지 않는다(follow_imports = "silent").
 # 모듈을 늘릴 때는 그 모듈이 CI 에서 초록인지 PR 로 먼저 확인한다 — main 이 빨가면 07:50 배포 게이트가 멈춘다.
 [tool.mypy]
-python_version = "3.11"
+# requires-python 은 3.11 이지만 잠긴 numpy 의 .pyi 가 `type` 문(3.12+)을 써서 3.11 로 두면 파싱에서 멈춘다.
+python_version = "3.12"
 files = [
     "src/scalp_it/ticksize.py",
     "src/scalp_it/labels.py",
