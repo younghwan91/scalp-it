@@ -16,11 +16,12 @@ swing-it(``storage.py``, 구 kr-quant)·krx-signal-engine(``quant_airflow_db_cli
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from typing import Any
 
 import pandas as pd
+
+from ..settings import DatabaseSettings
 
 _PG_PREFIXES = ("postgresql://", "postgres://")
 
@@ -55,7 +56,7 @@ def connect(dsn: str | None = None) -> Any:
 
     postgres 면 ``connect_timeout``·TCP keepalive 를 기본으로 붙인다(:data:`_PG_CONNECT_DEFAULTS`).
     """
-    target = dsn or os.environ.get("KR_QUANT_DB")
+    target = DatabaseSettings.from_env().resolve(dsn)  # dsn 이 비면 호출 시점의 KR_QUANT_DB
     if not target:
         raise ValueError("DSN 이 없다. 인자로 넘기거나 KR_QUANT_DB 를 설정하라.")
     if target.startswith(_PG_PREFIXES):

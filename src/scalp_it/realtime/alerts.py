@@ -16,13 +16,14 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import urllib.error
 import urllib.request
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
+
+from ..settings import AlertSettings
 
 if TYPE_CHECKING:
     from .pair_detector import Alert
@@ -67,7 +68,7 @@ class DiscordSink:
     """Discord 웹훅 훅. URL 없으면 비활성(``enabled=False``)."""
 
     def __init__(self, webhook_url: str | None = None, *, timeout: float = 5.0) -> None:
-        self.webhook_url = webhook_url or os.environ.get("PAIR_ALERT_DISCORD_WEBHOOK")
+        self.webhook_url = webhook_url or AlertSettings.from_env().discord_webhook
         self.timeout = timeout
 
     @property

@@ -38,6 +38,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..settings import CollectorSettings, DatabaseSettings
+
 WS_URL = "wss://api.kiwoom.com:10000/api/dostk/websocket"
 WS_URL_MOCK = "wss://mockapi.kiwoom.com:10000/api/dostk/websocket"
 
@@ -492,7 +494,7 @@ class KiwoomRealtimeCollector:
         # 실패가 틱·호가 경로에 번지지 않게 격리한다(_flush_quote_events). 끄려면
         # SCALP_QUOTE_EVENTS=0 — 코드 되돌림 없이 다음 런처부터.
         if quote_events is None:
-            quote_events = os.environ.get("SCALP_QUOTE_EVENTS", "1").strip() != "0"
+            quote_events = CollectorSettings.from_env().quote_events
         self._quote_events_on = bool(quote_events)
         self._qseq = SeqAssigner()
         self._qevent_buf: list[dict] = []
@@ -853,7 +855,7 @@ class KiwoomRealtimeCollector:
         OOM 으로 10초 재시작되자 15:20 종료까지 죽은 커넥션에 2,682번 insert 하다 실패했고,
         틱·호가는 스풀에만, quote_events 는 메모리 상한에서 잘려 유실됐다.
         """
-        target = self._dsn or os.environ.get("KR_QUANT_DB")
+        target = DatabaseSettings.from_env().resolve(self._dsn)
         if not target:
             if self._log:
                 self._log("DB 재연결 불가: dsn·KR_QUANT_DB 둘 다 없다")

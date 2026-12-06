@@ -347,3 +347,59 @@ def test_llm_provider_key_envs_match_provider_module():
     from scalp_it.score import provider
 
     assert provider._ENV_KEY_NAMES == dict(S.LLM_PROVIDER_KEY_ENVS)
+
+
+# ------------------------------------------------------------------ 재발 방지: 환경변수 정문은 하나
+
+
+#: settings.py 밖에서 환경을 직접 읽어도 되는 파일과 그 이유. 새 항목은 이유와 함께만 추가한다.
+ENV_READ_ALLOWLIST: dict[str, str] = {
+    "settings.py": "환경변수 정문 — 유일하게 os.environ 을 읽는다",
+}
+
+_ENV_ATTRS = {"environ", "environb", "getenv", "getenvb"}
+
+
+def _direct_env_reads(path: Path) -> list[int]:
+    """``os.environ``·``os.getenv``(별칭 import 포함)·``from os import environ`` 의 줄 번호."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    os_names = {"os"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            os_names |= {a.asname or a.name for a in node.names if a.name == "os"}
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Attribute) and node.attr in _ENV_ATTRS
+                and isinstance(node.value, ast.Name) and node.value.id in os_names):
+            hits.append(node.lineno)
+        elif (isinstance(node, ast.ImportFrom) and node.module == "os"
+              and any(a.name in _ENV_ATTRS for a in node.names)):
+            hits.append(node.lineno)
+    return sorted(hits)
+
+
+def test_guard_detects_direct_reads(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text("import os\nimport os as o\nfrom os import getenv\n"
+                 "a = os.environ.get('X')\nb = o.getenv('Y')\n# os.environ in a comment\n")
+    assert _direct_env_reads(p) == [3, 4, 5]
+
+
+def test_src_reads_environment_only_through_settings():
+    offenders = []
+    for path in sorted(SRC.rglob("*.py")):
+        rel = path.relative_to(SRC).as_posix()
+        if rel in ENV_READ_ALLOWLIST:
+            continue
+        lines = _direct_env_reads(path)
+        if lines:
+            offenders.append(f"{rel}:{','.join(map(str, lines))}")
+    assert not offenders, (
+        "src/ 에서 환경변수를 직접 읽는다 — scalp_it.settings 의 from_env 를 거쳐라"
+        f"(정말 예외라면 ENV_READ_ALLOWLIST 에 이유와 함께): {offenders}"
+    )
+
+
+def test_allowlist_entries_exist():
+    for rel in ENV_READ_ALLOWLIST:
+        assert (SRC / rel).exists(), rel

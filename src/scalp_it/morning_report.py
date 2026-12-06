@@ -21,6 +21,7 @@ from typing import Any
 
 from .realtime.pair_detector import limit_up_price
 from .regular_session import base_prices
+from .settings import DatabaseSettings
 from .ticksize import tick_size
 
 
@@ -151,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from .intraday.store import connect
 
-    dsn = os.environ.get("KR_QUANT_DB")
+    dsn = DatabaseSettings.from_env().dsn
     if not dsn:
         print("KR_QUANT_DB 없음", file=sys.stderr)
         return 2

@@ -30,7 +30,6 @@ import argparse
 import asyncio
 import contextlib
 import inspect
-import os
 import signal
 import sys
 import time
@@ -53,10 +52,16 @@ from .realtime.pair_detector import (
     parse_pairs_arg,
 )
 from .realtime.risk_guard import PositionLogSink, RiskGuard, RiskGuardConfig
+from .settings import DatabaseSettings, KiwoomSettings
 
 DEFAULT_WATCHLIST_PATH = "data/pair_watchlist.json"
 
 _TICK_COLS = "code, ts, price, volume, best_bid, side"
+
+
+def _resolve_dsn(dsn: str | None) -> str | None:
+    """``--dsn`` 우선, 비었으면 **호출 시점의** ``KR_QUANT_DB`` (옛 ``args.dsn or os.environ.get(...)``)."""
+    return DatabaseSettings.from_env().resolve(dsn)
 
 
 # --------------------------------------------------------------------- 쌍 로딩
@@ -260,7 +265,7 @@ def build_universe_inputs(args: argparse.Namespace) -> dict[str, Any]:
 
         # 감지기 생성 시점엔 아직 커넥션이 없다(live 모드는 run_live 가 따로 연다).
         # 유니버스는 장전 1회만 읽으면 되므로 짧게 열고 닫는다.
-        conn = connect(args.dsn or os.environ.get("KR_QUANT_DB"))
+        conn = connect(_resolve_dsn(args.dsn))
 
         today = date.today()  # noqa: DTZ011 — KST naive, 프로젝트 표준
         prev = previous_session(conn, today)
@@ -559,7 +564,7 @@ def _breaking_meta(args: argparse.Namespace, codes: list[str],
     try:
         from .intraday.store import connect
 
-        conn = connect(args.dsn or os.environ.get("KR_QUANT_DB"))
+        conn = connect(_resolve_dsn(args.dsn))
     except Exception:  # noqa: BLE001 — 메타 조회 실패로 감시를 죽이지 않는다
         return {"prev_close": fallback} if fallback else {}
     try:
@@ -649,8 +654,8 @@ async def _watch_program_flow(
 
     if guard is None:
         return
-    appkey = os.environ.get("KIWOOM_APP_KEY", "")
-    secret = os.environ.get("KIWOOM_APP_SECRET", "")
+    keys = KiwoomSettings.from_env()   # 기본 키 원문(strip 없음) — 옛 os.environ.get(..., "")
+    appkey, secret = keys.app_key, keys.app_secret
     if not appkey or not secret:
         bus.notice("[프로그램수급] 인증 정보 없음 → 감시 비활성")
         return
@@ -742,8 +747,8 @@ async def _watch_leader_scan(
         sector_followers,
     )
 
-    appkey = os.environ.get("KIWOOM_APP_KEY", "")
-    secret = os.environ.get("KIWOOM_APP_SECRET", "")
+    keys = KiwoomSettings.from_env()   # 기본 키 원문(strip 없음) — 옛 os.environ.get(..., "")
+    appkey, secret = keys.app_key, keys.app_secret
     if not appkey or not secret:
         bus.notice("[대장스캔] 인증 정보 없음 → 스캔 비활성")
         return
@@ -897,7 +902,7 @@ def _scan_sectors(args: argparse.Namespace, codes: list[str]) -> dict[str, str]:
     try:
         from .intraday.store import connect
 
-        conn = connect(args.dsn or os.environ.get("KR_QUANT_DB"))
+        conn = connect(_resolve_dsn(args.dsn))
         ph = _placeholder(conn)
         cur = conn.cursor()
         cur.execute(f"select code, sector from stocks where code in "
@@ -1309,11 +1314,8 @@ def _connect_order_client(args: argparse.Namespace, guard: Any) -> tuple[Any, An
         OrderLogSink,
     )
 
-    # 전용 키 우선(감지 소켓과 동일 정책).
-    env = dict(os.environ)
-    if os.environ.get("PAIR_DETECT_APP_KEY"):
-        env["KIWOOM_APP_KEY"] = os.environ["PAIR_DETECT_APP_KEY"]
-        env["KIWOOM_APP_SECRET"] = os.environ.get("PAIR_DETECT_APP_SECRET", "")
+    # 전용 키 우선(감지 소켓과 동일 정책). 전용 키가 있으면 시크릿도 전용 것만 본다.
+    env = KiwoomSettings.from_env().detector_credentials_env()
     try:
         appkey, secret = api_credentials(env)
     except KiwoomError as exc:
@@ -1509,11 +1511,10 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     poslog = build_poslog(args, guard)
 
     # 전용 키 우선 — 없으면 기본 키(그 경우 tick-collect 를 대체해야 함).
-    env = dict(os.environ)
-    dedicated = os.environ.get("PAIR_DETECT_APP_KEY")
+    keys = KiwoomSettings.from_env()
+    env = keys.detector_credentials_env()
+    dedicated = keys.has_dedicated_detector_key
     if dedicated:
-        env["KIWOOM_APP_KEY"] = dedicated
-        env["KIWOOM_APP_SECRET"] = os.environ.get("PAIR_DETECT_APP_SECRET", "")
         print("# 전용 키(PAIR_DETECT_APP_KEY)로 접속 — 프로덕션 수집과 충돌 없음", file=sys.stderr)
     else:
         print("# 기본 키(KIWOOM_APP_KEY)로 접속 — App key 1세션 제약: tick-collect 데몬을 "
@@ -1529,8 +1530,8 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     # 2026-09-07 사용자 결정 — 09-07 커버리지 확인(급등 9종목 중 3개, 12%+ 31종목
     # 중 15개를 구독 자체를 못 해서 놓침)에서 나온 조치. 앱키가 다르면 독립
     # 세션이라 같은 키로 커넥션을 늘릴 때의 kick 문제가 없다(모듈 docstring 참고).
-    key2 = os.environ.get("KIWOOM_APP_KEY_2", "").strip()
-    secret2 = os.environ.get("KIWOOM_APP_SECRET_2", "").strip()
+    key2 = keys.app_key_2          # strip 된 값
+    secret2 = keys.app_secret_2
     dual_key = bool(key2 and secret2)
 
     token = KiwoomClient(appkey, secret).token          # 주 키 실패는 런처 재시작 루프가 흡수
@@ -1541,10 +1542,10 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
     conn = None
     conn2 = None
     if store:
-        conn = connect(args.dsn or os.environ.get("KR_QUANT_DB"))
+        conn = connect(_resolve_dsn(args.dsn))
         init_realtime_tables(conn)
         if dual_key:
-            conn2 = connect(args.dsn or os.environ.get("KR_QUANT_DB"))
+            conn2 = connect(_resolve_dsn(args.dsn))
 
     # 정원은 type 개수로 정해진다(등록 100 ÷ type 수) — 0B·0D 면 50, 1h 까지면 33.
     cap = codes_per_connection(types)
@@ -1718,7 +1719,7 @@ def _build_etf_shadow(args: argparse.Namespace, trade_date: date) -> Any:
 
         from .realtime.etf_strength import CELLS, StrengthShadow, load_thresholds
 
-        tconn = connect(args.dsn or os.environ.get("KR_QUANT_DB"))
+        tconn = connect(_resolve_dsn(args.dsn))
         try:
             thr = load_thresholds(tconn, codes, trade_date.isoformat())
         finally:
@@ -1799,7 +1800,7 @@ def _build_rl_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any, s
             with log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"day": trade_date.isoformat(), **rec}, ensure_ascii=False) + "\n")
 
-        conn = connect(args.dsn or os.environ.get("KR_QUANT_DB"))
+        conn = connect(_resolve_dsn(args.dsn))
         try:
             cur = conn.cursor()
             n = int(getattr(args, "rl_codes", 8) or 8)
@@ -1908,7 +1909,7 @@ def _build_tiger_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any
         pq = Path(args.tiger_prevq)
         if pq.exists():
             prev = float(json.loads(pq.read_text())["q99_dstr30"])
-        conn = connect(args.dsn or os.environ.get("KR_QUANT_DB"))
+        conn = connect(_resolve_dsn(args.dsn))
         try:
             cur = conn.cursor()
             cur.execute("select code from stocks")      # 주식만(ETF 제외) — 리플레이와 같은 유니버스
@@ -2349,7 +2350,7 @@ def _main(args: argparse.Namespace) -> int:
     if args.live:
         return run_live(args, detector, guard, executor)
 
-    conn = connect(args.dsn or os.environ.get("KR_QUANT_DB"))
+    conn = connect(_resolve_dsn(args.dsn))
     # 후속주 구독 커버리지 경고 (오늘 ticks 에 후속주가 있는지).
     if args.replay is None:
         _warn_missing(conn, detector)
