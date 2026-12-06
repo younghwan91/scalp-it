@@ -27,6 +27,7 @@
 
 ## 검증 체크리스트 (푸시 전)
 1. `uv run ruff check <바꾼 파일>` — 레포 전체 자동 수정은 하지 않는다.
+   PR 에서는 CI 가 같은 일을 한다: `lint`(바뀐 .py 만 ruff)·`typecheck`(`[tool.mypy]` 허용 목록)·`hygiene`(바뀐 파일에 pre-commit). `lint`·`hygiene` 은 PR 에서만 돈다.
 2. `uv run pytest -q` — 전체. 감지기 플래그를 바꿨다면 `tests/test_profit_giveback.py`·`tests/test_cli_pair_detect_wiring.py`가 함께 바뀌어야 한다.
 3. 수집기 DB·소켓 경로를 바꿨다면 `--dsn` 없이 환경변수로 붙는 경우까지(`test_realtime_collector.py`, `test_collector_reconnect.py`).
 4. main에 머지한 것은 다음 평일 07:50에 라이브가 된다. 머지 전에 CI가 초록인지 본다(`--ci-gate`가 초록 아닌 커밋을 보류한다).
@@ -49,6 +50,8 @@
 uv sync --all-extras                  # uv sync는 안 준 extra를 지운다. --extra dev만 주면 numba(features)가 빠진다
 uv run pytest -q                      # 약 1,600개, 45초. CI(.github/workflows/ci.yml)도 push·PR마다 돌리지만 푸시 전에 직접 돌린다
 uv run ruff check <바꾼 파일>          # 레포 전체에는 기존 위반이 수백 건 있다. 대량 자동 수정 금지
+uv run --with mypy==1.15.0 mypy        # 타입 검사. 대상은 pyproject [tool.mypy] files 허용 목록
+uvx pre-commit@4.2.0 run --from-ref origin/main --to-ref HEAD  # 바뀐 파일 위생 검사. core.hooksPath 때문에 `pre-commit install` 은 안 된다
 uv run python scripts/forward_verdicts.py           # 전진 최종 판정 모아보기 (읽기 전용)
 uv run --extra pg python scripts/<x>.py ...         # DB 쓰는 스크립트. DSN은 ../quant-airflow/.env의 KR_QUANT_DB
 deploy/research_run.sh uv run python <학습·대규모 스크립트>  # 무거운 연구는 반드시 이 래퍼로 (라이브와 같은 호스트)

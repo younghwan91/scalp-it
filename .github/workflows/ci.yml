@@ -1,5 +1,11 @@
 name: CI
 
+# 07:50 배포 게이트(`pull-all --ci-gate`)는 main 머리 커밋의 모든 check run 이
+# success·skipped·neutral 일 때만 라이브 체크아웃을 fast-forward 한다.
+# 그래서 push(main)에서 도는 잡은 main 에서 늘 초록이어야 하고(test·typecheck),
+# 레포 전체로는 빨간 검사(lint·hygiene)는 pull_request 에서만 돌고 push 에선 skipped 다.
+# 필수 상태 검사 이름(`test`, commit-identity.yml 의 `check-identity`)은 바꾸지 않는다.
+
 on:
   push:
     branches: [main]
@@ -8,15 +14,91 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # PR 은 새 푸시가 옛 실행을 취소한다. main 은 커밋마다 끝까지 돌린다(배포 게이트가 본다).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - name: Install
         run: uv sync --extra dev
       - name: Forward verdicts (no keys, read-only)
         run: uv run python scripts/forward_verdicts.py
       - name: Tests
         run: uv run pytest -q
+
+  # 바뀐 .py 파일만 ruff 로 본다. 레포 전체에는 기존 위반이 수백 건 있고 대량 자동 수정은 금지라,
+  # "건드린 파일은 깨끗하게"만 강제한다. push(main)에서는 돌지 않는다(skipped).
+  lint:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Changed Python files
+        id: changed
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- '*.py' > "$RUNNER_TEMP/changed_py.txt"
+          echo "바뀐 .py 파일:"
+          sed 's/^/  /' "$RUNNER_TEMP/changed_py.txt"
+          if [ -s "$RUNNER_TEMP/changed_py.txt" ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "바뀐 .py 파일이 없다 — ruff 를 건너뛴다."
+          fi
+      - name: Install
+        if: steps.changed.outputs.any == 'true'
+        run: uv sync --extra dev
+      - name: Ruff (changed files only)
+        if: steps.changed.outputs.any == 'true'
+        run: xargs -d '\n' uv run ruff check < "$RUNNER_TEMP/changed_py.txt"
+
+  # [tool.mypy] files 허용 목록만 검사한다. main 에서 초록이어야 하므로 push 에서도 돈다.
+  # mypy 는 uv.lock 에 없어서 고정 버전을 --with 로 얹는다(lock 은 바꾸지 않는다).
+  typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --extra dev
+      - name: Mypy (allowlist in pyproject [tool.mypy])
+        run: uv run --with mypy==1.15.0 mypy
+
+  # .pre-commit-config.yaml 을 PR 의 바뀐 파일에만 돌린다. ruff 는 lint 잡이 보므로 여기서 건너뛴다.
+  hygiene:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: pre-commit (changed files only)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          SKIP: ruff
+        run: uvx pre-commit@4.2.0 run --from-ref "origin/${BASE_REF}" --to-ref HEAD --show-diff-on-failure
