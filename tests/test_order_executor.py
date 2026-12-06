@@ -384,7 +384,7 @@ def test_live_sell_fill_uses_holdings_and_query_failure_is_not_a_fill():
             return list(self.rows)
 
     c = _LiveClient()
-    ex = OrderExecutor(c, qty=1, live=True)
+    ex = OrderExecutor(c, qty=1, live=True, fill_poll_interval=0.0)   # 틱마다 조회(간격 제한 끔)
     t0 = datetime(2026, 8, 25, 9, 30, 0)
     ex.on_signal(_alert(ts=t0, entry=10000, tp=10050))
     ex.on_tick("294570", t0 + timedelta(seconds=2), 10000)    # live 매수 체결(is_filled=True)
@@ -830,7 +830,7 @@ def test_live_partial_fill_uses_holdings_delta():
     hold = [{"code": "294570", "qty": 4}]
     c = FakeClient(holdings=hold)
     ex = OrderExecutor(c, qty=4, live=True, partial_exit_ratio=0.5,
-                       partial_exit_gain=0.002)
+                       partial_exit_gain=0.002, fill_poll_interval=0.0)   # 틱마다 조회
     t0 = datetime(2026, 8, 25, 9, 30, 0)
     ex.on_signal(_alert(ts=t0, entry=10000, tp=10050))
     ex.on_tick("294570", t0 + timedelta(seconds=2), 9999)           # is_filled True → 체결

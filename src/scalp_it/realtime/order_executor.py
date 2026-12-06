@@ -37,6 +37,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -121,6 +122,8 @@ class OrderExecutor:
         pyramid_add_qty: int = 1,
         notice: Callable[[str], None] | None = None,
         book: PositionBook | None = None,
+        fill_poll_interval: float = 1.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._client = client
         self._qty = max(1, int(qty))
@@ -146,6 +149,14 @@ class OrderExecutor:
         # 체결 장부(krx-quant-core PositionBook) — **기록 전용**. 판단에 쓰지 않고, 실패해도
         # 경고만 남긴다(:meth:`_journal`). None 이면 아무것도 안 한다(기존 동작 그대로).
         self._book = book
+        # P3: live 체결 확인은 동기 잔고조회 HTTP(+어댑터 sleep)라 이벤트 루프를 막는다.
+        # 틱마다 부르면 급등주(초당 수십 틱)에서 루프가 포화되고 레이트리밋에 걸리므로
+        # 주문(종목, 주문번호)마다 최소 간격으로 제한한다. 간격 사이 틱은 '미체결'로 본다.
+        # 시계는 벽시계 단조 시계 — 루프 부하는 틱 시각이 아니라 실제 경과 시간에 비례한다.
+        self._fill_poll_interval = max(0.0, float(fill_poll_interval))
+        self._clock = clock
+        self._last_fill_poll: dict[tuple[str, str], float] = {}
+        self._forced_fill_poll: set[tuple[str, str]] = set()
         self.positions: list[LivePosition] = []
         self.history: list[LivePosition] = []
 
@@ -248,7 +259,10 @@ class OrderExecutor:
         if ts < pos.alert_ts:
             return False
         if pos.status == "pending":
-            filled = self._check_fill(pos, ts, price)
+            # 취소 직전에는 간격 제한을 한 번 건너뛰고 실조회한다 — 직전 1초 안에 붙은
+            # 주문을 '미체결'로 오판해 취소하면 안 된다.
+            due = ts >= pos.cancel_deadline or pos.leader_lost
+            filled = self._check_fill(pos, ts, price, force=due)
             if not filled:
                 # 미체결 취소 시각 도달 또는 대장 이탈(살 이유 상실) → 취소.
                 if ts >= pos.cancel_deadline or pos.leader_lost:
@@ -299,7 +313,8 @@ class OrderExecutor:
         C-1: 접수만 확인하고 exited 로 찍으면 실계좌엔 1주가 남는데 시스템은 청산으로
         집계한다. 하락 중 손절 지정가는 정확히 안 붙는 구간이라 실제로 자주 일어난다.
         """
-        if self._check_sell_fill(pos, price):
+        chase_due = pos.sell_deadline is not None and ts >= pos.sell_deadline
+        if self._check_sell_fill(pos, price, force=chase_due):
             if 0 < pos.sell_qty < pos.qty:
                 self._journal("sell", pos.code, pos.sell_qty, pos.sell_price, ts, pos.sell_ord_no)
                 # 분할 체결 — 포지션은 **끝나지 않았다**. 잔량을 그대로 감시로 되돌린다.
@@ -395,7 +410,9 @@ class OrderExecutor:
         if not self._pyramid_arms:
             return
         if pos.add_pending_qty > 0:
-            if self._is_buy_filled(pos.add_ord_no, float(pos.add_price or 0), pos.code, price):
+            add_due = pos.add_deadline is not None and ts >= pos.add_deadline
+            if self._is_buy_filled(pos.add_ord_no, float(pos.add_price or 0), pos.code, price,
+                                   force=add_due):
                 self._journal("buy", pos.code, pos.add_pending_qty, pos.add_price, ts, pos.add_ord_no)
                 pos.qty += pos.add_pending_qty
                 pos.pyramid_next += 1
@@ -481,7 +498,26 @@ class OrderExecutor:
             return False
         return self._sell(pos, ts, round(price), reason, qty=pqty)
 
-    def _is_buy_filled(self, ord_no: str | None, ref_price: float, code: str, price: float) -> bool:
+    def _fill_poll_due(self, code: str, ord_no: str, *, force: bool = False) -> bool:
+        """이 주문의 live 체결 조회를 지금 해도 되는가(P3 간격 제한).
+
+        ``force`` 는 취소·재호가 직전처럼 '지금 상태를 꼭 알아야 하는' 순간이다. 주문마다
+        **한 번만** 간격을 건너뛴다 — 취소가 거부돼 매 틱 재시도하는 동안 강제 조회가
+        다시 틱마다 HTTP 를 부르면 막으려던 문제가 그대로 돌아온다.
+        """
+        key = (code, str(ord_no))
+        now = self._clock()
+        if force and key not in self._forced_fill_poll:
+            self._forced_fill_poll.add(key)
+        else:
+            last = self._last_fill_poll.get(key)
+            if last is not None and now - last < self._fill_poll_interval:
+                return False
+        self._last_fill_poll[key] = now
+        return True
+
+    def _is_buy_filled(self, ord_no: str | None, ref_price: float, code: str, price: float,
+                       *, force: bool = False) -> bool:
         """매수 지정가(``ref_price``)가 체결됐는지. live 는 미체결조회, dry 는 틱 관통 근사.
 
         :meth:`_check_fill`(진입)과 불타기 추가매수 양쪽이 같은 판정을 쓰도록 뽑아냈다
@@ -489,6 +525,8 @@ class OrderExecutor:
         (2026-08-25 033340 사고와 같은 종류).
         """
         if self._live and ord_no:
+            if not self._fill_poll_due(code, ord_no, force=force):
+                return False   # 간격 안 — HTTP 없이 '아직 미체결'(다음 조회에서 확인)
             try:
                 return self._client.is_filled(ord_no, code)
             except Exception:  # noqa: BLE001 — 조회 실패 시 체결로 단정하지 않는다
@@ -500,9 +538,10 @@ class OrderExecutor:
         # _fill_basis 는 __init__ 에서 through/touch 로 정규화돼 코어의 ValueError 에 닿지 않는다.
         return limit_buy_filled(ref_price, price, self._fill_basis)
 
-    def _check_fill(self, pos: LivePosition, ts: datetime, price: float) -> bool:
+    def _check_fill(self, pos: LivePosition, ts: datetime, price: float,
+                    *, force: bool = False) -> bool:
         """대기 매수가 체결됐는지."""
-        filled = self._is_buy_filled(pos.buy_ord_no, pos.entry, pos.code, price)
+        filled = self._is_buy_filled(pos.buy_ord_no, pos.entry, pos.code, price, force=force)
         if filled:
             pos.status = "filled"
             pos.fill_ts = ts
@@ -533,7 +572,7 @@ class OrderExecutor:
         except Exception as exc:  # noqa: BLE001 — 기록 실패가 매매를 멈추면 안 된다
             self._notice(f"[주문][경고] 장부 기록 실패 — {code} {side} {qty}주 @ {price}: {exc}")
 
-    def _check_sell_fill(self, pos: LivePosition, price: float) -> bool:
+    def _check_sell_fill(self, pos: LivePosition, price: float, *, force: bool = False) -> bool:
         """청산 매도가 체결됐는지. live 는 잔고 소멸, dry 는 매수와 대칭인 근사.
 
         live 에서 :meth:`KiwoomOrderClient.is_filled` 를 그대로 쓰면 **뜻이 뒤집힌다** —
@@ -554,6 +593,8 @@ class OrderExecutor:
                     f"잔고 조회 경로가 없다 · 수동 확인 필요"
                 )
                 return False
+            if not self._fill_poll_due(pos.code, pos.sell_ord_no, force=force):
+                return False   # P3 간격 안 — 잔고조회 HTTP 없이 '아직 미체결'
             try:
                 rows = holdings()
             except Exception:  # noqa: BLE001 — 조회 실패를 체결로 단정하지 않는다
