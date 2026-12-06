@@ -133,12 +133,32 @@ def test_discord_failure_is_timestamped(capsys, monkeypatch):
 
 
 def test_live_exception_prints_use_log_exc():
-    """프레임·틱배치·돌발재료 예외는 traceback 을 남긴다 — 문자열만 찍던 print 로 돌아가지 않게."""
+    """틱배치·돌발재료 예외는 traceback 을 남긴다 — 문자열만 찍던 print 로 돌아가지 않게.
+
+    소켓 프레임(``on_frame``) 예외는 단계·틱 단위 ``FrameErrorLog`` 로 옮겨 갔다(A-08, #30) —
+    아래 ``test_frame_error_log_is_stamped_with_traceback`` 가 본다.
+    """
     src = (ROOT / "src" / "scalp_it" / "cli_pair_detect.py").read_text(encoding="utf-8")
-    for prefix in ("[감지][경보] 프레임 처리 중 예외", "[감지][경보] 틱 처리 중 예외",
-                   "[돌발재료][경보] 감시 중 예외"):
+    for prefix in ("[감지][경보] 틱 처리 중 예외", "[돌발재료][경보] 감시 중 예외"):
         assert f'log_exc(f"{prefix}' in src, prefix
         assert f'print(f"{prefix}' not in src, prefix
+    assert "frame_errors.record(" in src and "_process_tick(t, " in src
+
+
+def test_frame_error_log_is_stamped_with_traceback(capsys):
+    """``on_frame`` 단계 예외: 첫 줄에 시각 접두, 이어서 traceback(접두 없음)."""
+    from scalp_it.cli_pair_detect import FrameErrorLog
+
+    errors = FrameErrorLog()
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError as exc:
+        errors.record("감지기", "000001", exc)
+    err = capsys.readouterr().err
+    first, rest = err.split("\n", 1)
+    assert STAMP_RE.match(first)
+    assert "[감지][경보] 감지기 예외(000001) RuntimeError: boom" in first
+    assert rest.startswith("Traceback (most recent call last)")
 
 
 def test_detect_log_parsers_still_match_stamped_lines():
