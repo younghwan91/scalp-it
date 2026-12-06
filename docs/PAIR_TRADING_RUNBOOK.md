@@ -63,8 +63,7 @@
 그쪽은 안 깨진다. 사람이 손으로 치는 이 블록만 경로에 의존한다.)
 
     cd ~/git/scalp-it
-    export $(grep -E '^KIWOOM_APP_(KEY|SECRET)=' ../quant-airflow/.env | xargs)
-    export $(grep -v '^#' ../kr-quant/.env | xargs)
+    set -a; . ../quant-airflow/.env; set +a    # KIWOOM_APP_* + KR_QUANT_DB (2026-09-13 이관)
 
     # dry-run — cron 과 같은 플래그에서 --confirm-real 만 뺀다
     uv run --extra pg scalp-pair-detect --live --live-order --duration 09:00-15:20 ...

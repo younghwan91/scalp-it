@@ -86,8 +86,8 @@ def test_crontab_nightly_line_matches_file_style():
     text = (ROOT / "deploy" / "crontab.simnode").read_text(encoding="utf-8")
     line = next(x for x in text.splitlines() if "kqc nightly" in x and not x.startswith("#"))
     assert line == (
-        '45 17 * * 1-5 cd /home/young/git/scalp-it && export $(grep -v "^#" '
-        '../quant-airflow/.env | xargs) && deploy/research_run.sh /home/young/.local/bin/uv '
+        '45 17 * * 1-5 cd /home/young/git/scalp-it && set -a && . '
+        '../quant-airflow/.env && set +a && deploy/research_run.sh /home/young/.local/bin/uv '
         'run kqc nightly . >> data/nightly.cron.log 2>&1'
     )
     times = [tuple(map(int, m.groups())) for m in

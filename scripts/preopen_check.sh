@@ -50,7 +50,7 @@ if [ -r "$KW_ENV" ]; then
   grep -q '^KR_QUANT_DB=' "$KW_ENV" && ok "KR_QUANT_DB 선언됨" \
                                     || bad "KR_QUANT_DB 가 $KW_ENV 에 없다"
 else
-  bad "읽을 수 없음: $KW_ENV — 런처의 export 가 조용히 빈 값이 된다"
+  bad "읽을 수 없음: $KW_ENV — 런처와 크론 줄이 source 단계에서 멈춘다"
 fi
 
 # 보유 종목 하드 차단 목록 — 레포 밖 파일. 없으면 주문 실행기가 fail-closed 로 꺼진다.
@@ -139,7 +139,7 @@ sec "3) DB(틱이 실제로 들어갈 곳)"
 # 실패한다 — 2026-09-11 에 프라이머리가 simnode 로 승격된 뒤 특히 조심할 것.
 DB_OUT="DB_ENV_MISSING"
 if [ -r "$KQ_ENV" ]; then
-  # 런처와 같은 방식으로 읽는다(`set -a` + source). 이 서브셸 안에서만 유효하다.
+  # 런처·크론과 같은 방식으로 읽는다(`set -a; . .env; set +a`). 이 서브셸 안에서만 유효하다.
   DB_OUT="$(set -a; . "$KQ_ENV"; set +a; "$UV" run --extra pg python -c '
 import os, psycopg2
 con = psycopg2.connect(os.environ["KR_QUANT_DB"], connect_timeout=5)
