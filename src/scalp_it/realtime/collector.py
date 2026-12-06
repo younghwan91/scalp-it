@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..settings import CollectorSettings, DatabaseSettings
+from .logutil import log_line
 from .schemas import QuoteEventRow, QuoteRow, TickRow, ViRow
 
 WS_URL = "wss://api.kiwoom.com:10000/api/dostk/websocket"
@@ -526,7 +527,8 @@ class KiwoomRealtimeCollector:
         self._trade_date = trade_date or date.today()  # noqa: DTZ011 — KST naive, 프로젝트 표준
         self._on_frame = on_frame
         self._max_backoff = max_backoff
-        self._log = log or (lambda m: print(m, flush=True))
+        # 운영 로그엔 시각 접두(A-13) — 끊김·insert 실패가 언제였는지 로그만으로 안다.
+        self._log = log or log_line
 
         self._reg_limit = int(reg_limit)   # 장중 추가(add_codes)가 한도를 알아야 한다
         if per_conn is None:

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from ..settings import AlertSettings
+from .logutil import log_line
 
 if TYPE_CHECKING:
     from .pair_detector import Alert
@@ -93,7 +94,7 @@ class DiscordSink:
                 pass
         except (urllib.error.URLError, OSError) as exc:
             # 알림 채널 실패가 감지 루프를 죽이면 안 된다 — 경고만.
-            print(f"[알림] Discord 웹훅 실패: {exc}", file=sys.stderr, flush=True)
+            log_line(f"[알림] Discord 웹훅 실패: {exc}", file=sys.stderr)
 
     def notice(self, text: str) -> None:
         """상태 메시지(킬스위치 배너 등)를 웹훅으로."""
@@ -108,7 +109,7 @@ class DiscordSink:
             with urllib.request.urlopen(req, timeout=self.timeout):
                 pass
         except (urllib.error.URLError, OSError) as exc:
-            print(f"[알림] Discord 웹훅 실패: {exc}", file=sys.stderr, flush=True)
+            log_line(f"[알림] Discord 웹훅 실패: {exc}", file=sys.stderr)
 
 
 class AlertBus:
