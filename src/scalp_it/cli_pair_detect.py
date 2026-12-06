@@ -42,6 +42,7 @@ from typing import Any
 
 from .intraday.store import _placeholder, connect, is_postgres
 from .realtime.alerts import AlertBus, build_default_bus
+from .realtime.logutil import log_exc, log_line
 from .realtime.order_executor import OrderExecutor
 from .realtime.pair_detector import (
     DEFAULT_WATCHLIST,
@@ -1121,7 +1122,7 @@ async def _watch_breaking_materials(
                            f"{len(rejected)}종목: "
                            f"{', '.join(rejected[:5])}")
         except Exception as exc:  # noqa: BLE001 — 감시 실패로 수집을 죽이지 않는다
-            print(f"[돌발재료][경보] 감시 중 예외(계속): {exc}", file=sys.stderr)
+            log_exc(f"[돌발재료][경보] 감시 중 예외(계속): {exc}")
 
 
 def _drain_leader_events(detector: PairDetector, guard: RiskGuard | None,
@@ -1283,7 +1284,7 @@ def build_order_executor(
                          partial_exit_after_s=args.partial_exit_after,
                          pyramid_arms=tuple(sorted(args.pyramid_arm or ())),
                          pyramid_add_qty=args.pyramid_add_qty,
-                         notice=lambda s: print(s, flush=True),
+                         notice=log_line,   # 시각 접두(A-13)
                          # 장부는 **실발주일 때만** — dry-run 모의 체결이 실계좌 journal 처럼
                          # data/positions 에 쌓이면 사후 대사가 거짓 포지션을 본다.
                          book=_open_position_book() if real else None)
@@ -1423,8 +1424,7 @@ def run_realtime(args: argparse.Namespace, conn: Any, detector: PairDetector,
             except KeyboardInterrupt:
                 raise
             except Exception as exc:  # noqa: BLE001 — N-2: 한 틱배치 오류로 감지 루프 죽지 않게
-                print(f"[감지][경보] 틱 처리 중 예외 — 루프 계속: {exc}",
-                      file=sys.stderr, flush=True)
+                log_exc(f"[감지][경보] 틱 처리 중 예외 — 루프 계속: {exc}")
             if deadline is not None and datetime.now() >= deadline:  # noqa: DTZ005
                 break
             time.sleep(args.poll_interval)
@@ -1480,6 +1480,7 @@ class FrameErrorLog:
     예외 문자열만 찍으면 어디서 났는지 알 수 없다. 그렇다고 틱마다 traceback 을 찍으면
     고질 버그 하나가 로그를 덮는다. 키 ``(단계, 종목, 예외형)`` 마다 처음
     ``limit`` 번은 traceback 까지, 그 뒤는 10의 거듭제곱 번째에 누적 횟수만 남긴다.
+    줄 머리에는 `realtime.logutil` 의 시각 접두(A-13)가 붙는다.
     """
 
     def __init__(self, limit: int = FRAME_ERROR_TRACEBACK_LIMIT) -> None:
@@ -1495,11 +1496,13 @@ class FrameErrorLog:
         if n <= self.limit:
             suffix = (f" — 같은 예외는 이후 누적 횟수만 기록(traceback {self.limit}회 한도)"
                       if n == self.limit else "")
-            print(f"{label} — 소켓 루프 계속{suffix}", file=sys.stderr, flush=True)
+            log_line(f"{label} — 소켓 루프 계속{suffix}", file=sys.stderr)
+            # 시각 접두는 첫 줄에만(logutil.log_exc 와 같은 형식). traceback 은 record 가 except
+            # 밖에서 불려도 남도록 format_exc 대신 넘겨받은 예외에서 찍는다.
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
             sys.stderr.flush()
         elif n >= 10 and 10 ** (len(str(n)) - 1) == n:
-            print(f"{label} — 누적 {n}회(traceback 생략)", file=sys.stderr, flush=True)
+            log_line(f"{label} — 누적 {n}회(traceback 생략)", file=sys.stderr)
 
 
 def _guarded_call(errors: FrameErrorLog, stage: str, code: str,
@@ -1699,7 +1702,7 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
             token2, codes_b, conn=conn2, dsn=(args.dsn if store else None),
             types=types, url=url, store=store, trade_date=trade_date,
             on_frame=on_frame, flush_interval=args.flush_interval,
-            log=lambda m: print(f"[key2]{m}", flush=True),
+            log=lambda m: log_line(f"[key2]{m}"),
             spool_dir=f"{spool_base}/b" if spool_base else None,
         )
         collector = DualKeyCollector(collector_a, collector_b)
