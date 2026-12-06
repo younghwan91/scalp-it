@@ -32,8 +32,11 @@ import asyncio
 import contextlib
 import json
 import os
+import sqlite3
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -60,6 +63,13 @@ _INITIAL_BACKOFF_S = 1.0
 WS_OPEN_TIMEOUT_S = 5.0
 #: LOGIN·REG 응답을 기다리는 시한(초). 사이에 온 PING 은 되돌려주며 계속 기다린다.
 HANDSHAKE_REPLY_TIMEOUT_S = 10.0
+#: 수집기 DB 커넥션에만 거는 statement_timeout(밀리초). 서버 쪽 락 대기에 걸린 insert 가 DB 스레드를
+#: 영영 붙잡지 않고 실패(→ 스풀·재연결)로 끝나게 한다. adapters.db.connect 는 연구 스크립트도 써서 거기엔 안 건다.
+DB_STATEMENT_TIMEOUT_MS = 30_000
+#: 종료 flush 상한(초). 넘기면 남은 버퍼를 스풀에 남기고 나간다(_emergency_spool).
+FINAL_FLUSH_TIMEOUT_S = 60.0
+#: 진행 중 flush 가 flush 주기의 이 배수보다 오래 걸리면 한 번 경보를 찍는다.
+_FLUSH_STALL_WARN_INTERVALS = 3
 #: 제어 프레임(SYSTEM 등) 로그 한 줄의 최대 길이.
 _CONTROL_LOG_MAXLEN = 300
 
@@ -461,6 +471,26 @@ def plan_additions(
     return ok, rejected
 
 
+class _LoopLock:
+    """지금 도는 이벤트 루프에 묶인 ``asyncio.Lock`` — 루프 안에서 처음 쓸 때 만든다.
+
+    수집기는 루프 밖(``run_live``)에서 만들어지고 ``asyncio.run`` 안에서 쓰인다. 락이
+    한 번 경합하면 그 루프에 묶이므로, 루프가 바뀌면(테스트의 ``asyncio.run`` 반복 등)
+    새로 만든다. 한 스레드에서 두 루프가 동시에 돌 수는 없어 교체가 보유 중인 락을 깨지 않는다.
+    """
+
+    def __init__(self) -> None:
+        self._lock: asyncio.Lock | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def get(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._loop is not loop:
+            self._lock = asyncio.Lock()
+            self._loop = loop
+        return self._lock
+
+
 #: 행 내용 탓에 몇 번을 다시 넣어도 똑같이 실패하는 SQLSTATE 계열 — 22 데이터 예외, 23 제약 위반,
 #: 42 문법·스키마(없는 컬럼 등). 08(연결)·53(자원)·57(관리자 종료) 같은 나머지는 순단으로 본다.
 _POISON_SQLSTATE_CLASSES = ("22", "23", "42")
@@ -472,8 +502,6 @@ def _is_poison_error(exc: BaseException) -> bool:
     순단(OperationalError·InterfaceError·끊긴 소켓)은 False — 기존대로 보존·스풀·재연결한다.
     psycopg2 는 지연·선택 임포트한다(테스트·sqlite 전용 환경엔 없을 수 있다). sqlite3 예외도 같은 계열로 본다.
     """
-    import sqlite3
-
     code = getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)
     if isinstance(code, str) and len(code) >= 2:
         return code[:2] in _POISON_SQLSTATE_CLASSES
@@ -562,8 +590,29 @@ class KiwoomRealtimeCollector:
         self._spool_dir = Path(spool_dir) if spool_dir else None
         # 버퍼마다 "앞에서부터 몇 행이 이미 spool 파일에 있나" — 실패 때 새 꼬리만 append 한다(_write_spool).
         self._spooled: dict[str, int] = {}
+        # 스풀 파일 조작(DB 스레드)과 종료 시 비상 스풀(루프 스레드, _emergency_spool)이 겹치지 않게 한다.
+        # 비상 스풀 뒤에는 fenced 가 켜져 DB 스레드가 파일을 더 건드리지 않는다.
+        self._spool_lock = threading.Lock()
+        self._spool_fenced = False
         if self._spool_dir:
             self._load_spool()
+
+        # DB I/O(insert·스풀·재연결)는 루프 밖 전용 스레드 하나에서 돈다(#25, audit P10) — 느린 DB 가
+        # 프레임 수신·PING 응답을 막지 않게. 스레드가 하나뿐이고 flush 도 한 번에 하나라 `_conn` 을
+        # 두 스레드가 동시에 쓰는 일은 없다. sqlite 커넥션은 만든 스레드 밖에서 쓰면 거부하므로
+        # (check_same_thread) 처음 받은 커넥션이 sqlite 면 예전처럼 루프 스레드에서 바로 쓴다 —
+        # 로컬 파일이라 네트워크 지연도 없다. 한 번 정한 방식은 바꾸지 않는다(재연결로 만든 커넥션도
+        # 같은 스레드에서 쓰이게).
+        self._offload_db = not isinstance(conn, sqlite3.Connection)
+        self._db_pool: ThreadPoolExecutor | None = None
+        # 진행 중인 flush(루프 스레드의 future). None 이 아니면 다음 flush 는 그것이 끝나고
+        # 결과가 버퍼에 반영될 때까지 기다린다(single-flight).
+        self._flush_pending: asyncio.Future | None = None
+        self._flush_started = 0.0        # 진행 중 flush 를 시작한 monotonic 시각(지연 경보용)
+        self._stall_warned = False       # 그 flush 에 지연 경보를 이미 찍었나
+        # statement_timeout 을 건 커넥션 — 바뀌면(재연결·테스트 교체) 다음 flush 가 다시 건다.
+        self._prepared_conn: Any = None
+        self._own_conn = False   # _conn 을 이 수집기가 만들었나(재연결) — 그러면 바꿀 때·끝날 때 닫는다
 
         # 통계
         self.frames_seen = 0
@@ -582,6 +631,10 @@ class KiwoomRealtimeCollector:
         # 응답인지 확실히 짝지을 수 없으므로 have·added_codes 는 되돌리지 않는다 — 로그와 이 카운터로만 드러낸다.
         self.reg_rejections = 0
         self._last_add: dict[str, list[str]] = {}   # grp_no → 직전 장중 REG 배치(거절 로그의 단서)
+        # 장중 add_codes·remove_codes 직렬화(audit A-11). 대장스캔·수집채움·돌발재료 태스크가 따로
+        # 부르는데, 빈자리 계산과 have 반영 사이에 `await ws.send` 가 있어 둘이 같은 빈자리를 보고
+        # 둘 다 REG 하면 등록 한도를 넘는다. 정원은 App key(이 인스턴스)마다라 락도 인스턴스마다 둔다.
+        self._sub_lock = _LoopLock()
         # PING 응답 태스크 — 참조를 들고 있어야 GC 되지 않고, 실패도 회수된다.
         self._bg_tasks: set[asyncio.Task] = set()
 
@@ -616,7 +669,14 @@ class KiwoomRealtimeCollector:
             for t in [*tasks, flusher]:
                 with contextlib.suppress(asyncio.CancelledError):
                     await t
-            self._flush()  # graceful: 남은 버퍼를 마저 쓴다
+            # graceful: 남은 버퍼를 마저 쓴다. 취소된 flusher 의 I/O 가 아직 돌고 있으면 그것이 끝나고
+            # 반영될 때까지 기다린 뒤 새로 flush 하므로, 연결 태스크가 멈춘 지금 버퍼 전부가 대상이다.
+            # 상한을 둔다 — DB 가 걸려 있으면 영영 안 끝난다. 넘기면 버퍼 전부를 스풀에 남기고 나간다.
+            try:
+                await asyncio.wait_for(self._flush_async(), timeout=FINAL_FLUSH_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                self._emergency_spool(f"종료 flush 가 {FINAL_FLUSH_TIMEOUT_S:.0f}초 안에 안 끝남")
+            self._shutdown_db_pool()
             self._log(
                 f"종료 · 프레임 {self.frames_seen:,} · 틱 {self.ticks_stored:,} · "
                 f"호가 {self.quotes_stored:,} · 호가이벤트 {self.quote_events_stored:,} · "
@@ -692,7 +752,17 @@ class KiwoomRealtimeCollector:
         return codes_per_connection(self._types, reg_limit=self._reg_limit)
 
     async def add_codes(self, codes: Sequence[str]) -> tuple[list[str], list[str]]:
-        """장중에 종목을 구독에 **추가**한다 → ``(추가된 것, 거절된 것)``.
+        """장중 구독 추가 — 빈자리 계산 → REG 전송 → have 반영을 락 하나로 묶는다(A-11)."""
+        async with self._sub_lock.get():
+            return await self._add_codes_locked(codes)
+
+    async def remove_codes(self, codes: Sequence[str]) -> list[str]:
+        """장중 구독 해제 — add_codes 와 같은 락으로 직렬화한다(A-11)."""
+        async with self._sub_lock.get():
+            return await self._remove_codes_locked(codes)
+
+    async def _add_codes_locked(self, codes: Sequence[str]) -> tuple[list[str], list[str]]:
+        """장중에 종목을 구독에 **추가**한다 → ``(추가된 것, 거절된 것)``. ``_sub_lock`` 안에서만 부른다.
 
         만쥬 §6 — "예상치 못한 돌발 뉴스가 나오면 즉각 관련 종목 매수". 장전에 고른
         유니버스에 그 종목이 없으면 구독조차 없어서 감시를 못 한다.
@@ -740,8 +810,8 @@ class KiwoomRealtimeCollector:
         self._log(f"[conn{grp_no}] 장중 구독 추가 {len(ok)}종목: {', '.join(ok)}")
         return ok, rejected
 
-    async def remove_codes(self, codes: Sequence[str]) -> list[str]:
-        """장중에 종목 구독을 **해제**한다 → 실제로 내린 것.
+    async def _remove_codes_locked(self, codes: Sequence[str]) -> list[str]:
+        """장중에 종목 구독을 **해제**한다 → 실제로 내린 것. ``_sub_lock`` 안에서만 부른다.
 
         등록 한도가 있어 새 대장을 붙이려면 식은 종목을 내려야 한다. 실패해도
         수집을 죽이지 않는다 — 자리를 못 비웠을 뿐이고, 그러면 다음 추가가 거절될
@@ -894,7 +964,7 @@ class KiwoomRealtimeCollector:
     async def _flush_loop(self) -> None:
         while not self._stop.is_set():
             await self._sleep_or_stop(self._flush_interval)
-            self._flush()
+            await self._flush_async()
 
     def _reconnect_db(self) -> bool:
         """DB 순단 후 커넥션 재생성. 실패해도 예외를 삼키고 False.
@@ -912,12 +982,47 @@ class KiwoomRealtimeCollector:
             return False
         from .store import connect as _db_connect
         try:
-            self._conn = _db_connect(target)
-            return True
+            new = _db_connect(target)
         except Exception as exc:  # noqa: BLE001 — 재연결 실패는 다음 flush 에서 재시도
             if self._log:
                 self._log(f"DB 재연결 실패: {exc}")
             return False
+        old, self._conn = self._conn, new
+        if old is not None and old is not new and self._own_conn:
+            # 옛 커넥션을 닫는다 — 안 닫으면 순단마다 서버 쪽 세션·소켓이 하나씩 쌓인다. 이미 죽었으면 무시.
+            # 호출부가 넘긴 처음 커넥션은 닫지 않는다 — 호출부가 끝에 그것으로 집계(cli_tick)하고 닫는다.
+            with contextlib.suppress(Exception):
+                old.close()
+        self._own_conn = True
+        self._prepare_conn()
+        return True
+
+    def _prepare_conn(self) -> None:
+        """수집기 커넥션에 ``statement_timeout`` 을 건다(PG 만). 실패해도 삼킨다 — 그 커넥션은 곧 insert 가
+        실패해 재연결된다. 서버 쪽 락 대기에 걸린 insert 가 DB 스레드를 영영 붙잡으면 flush 가 멈추고 아무것도
+        스풀되지 않는다 — 시한이 있으면 그것이 평소의 실패(스풀·재연결) 경로가 된다.
+        """
+        conn = self._conn
+        if conn is None or conn is self._prepared_conn:
+            return
+        from .store import is_postgres
+
+        if not is_postgres(conn):
+            self._prepared_conn = conn
+            return
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute(f"SET statement_timeout = {int(DB_STATEMENT_TIMEOUT_MS)}")
+            finally:
+                cur.close()
+            conn.commit()
+            self._prepared_conn = conn
+        except Exception as exc:  # noqa: BLE001 — 죽은 커넥션이면 다음 insert 가 재연결한다
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            if self._log:
+                self._log(f"statement_timeout 설정 실패: {exc}")
 
     _SPOOL_FILES: ClassVar[dict[str, str]] = {
         "_tick_buf": "ticks.jsonl",
@@ -941,8 +1046,10 @@ class KiwoomRealtimeCollector:
         """아직 안 들어간 버퍼를 spool 파일에 미러링한다 — **새로 붙은 꼬리만 append** 한다.
 
         불변식: 파일은 늘 ``buf[:self._spooled[buf_attr]]`` 와 같다("지금 안 들어간 것 전부", 중복 없음).
-        버퍼는 뒤로만 자라고 insert 성공 때만 통째로 비워지며 그때 :meth:`_clear_spool` 이 파일과 카운트를
-        함께 지운다. 시작 때 되살린 행은 이미 파일에 있으므로 :meth:`_load_spool` 이 카운트를 그 길이로 잡는다.
+        버퍼는 뒤로만 자라고 insert 성공 때만 앞에서 그 스냅숏 길이만큼 지워지며(:meth:`_apply_flush`)
+        그때 :meth:`_clear_spool` 이 파일과 카운트를 함께 지운다. ``buf`` 로는 flush 스냅숏(그 시점 버퍼
+        전체의 복사본)이 온다 — 지난 스냅숏은 지금 버퍼의 앞부분이므로 ``done <= len(buf)`` 다.
+        시작 때 되살린 행은 이미 파일에 있으므로 :meth:`_load_spool` 이 카운트를 그 길이로 잡는다.
 
         예전엔 매 flush(1.5초)마다 버퍼 전체를 다시 직렬화해 덮어썼다 — DB 순단 T초 동안 누적 O(T²)
         작업이 이벤트 루프를 막았고(audit P1), 비원자적 쓰기라 도중에 죽으면 파일이 깨졌다(A-10).
@@ -951,20 +1058,23 @@ class KiwoomRealtimeCollector:
         path = self._spool_path(buf_attr)
         if path is None:
             return
-        done = self._spooled.get(buf_attr, 0)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if done < 0 or done > len(buf):
-                self._rewrite_spool(path, buf)
-            elif done < len(buf):
-                with path.open("a", encoding="utf-8") as fh:
-                    fh.write(self._spool_text(buf[done:]))
-            self._spooled[buf_attr] = len(buf)
-        except OSError as exc:
-            # 일부만 써졌을 수 있다 — 다음 번에 통째로 다시 써서 불변식을 되찾는다.
-            self._spooled[buf_attr] = self._SPOOL_DIRTY
-            if self._log:
-                self._log(f"spool 쓰기 실패({buf_attr}): {exc}")
+        with self._spool_lock:
+            if self._spool_fenced:   # 종료 비상 스풀이 파일을 넘겨받았다(_emergency_spool)
+                return
+            done = self._spooled.get(buf_attr, 0)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if done < 0 or done > len(buf):
+                    self._rewrite_spool(path, buf)
+                elif done < len(buf):
+                    with path.open("a", encoding="utf-8") as fh:
+                        fh.write(self._spool_text(buf[done:]))
+                self._spooled[buf_attr] = len(buf)
+            except OSError as exc:
+                # 일부만 써졌을 수 있다 — 다음 번에 통째로 다시 써서 불변식을 되찾는다.
+                self._spooled[buf_attr] = self._SPOOL_DIRTY
+                if self._log:
+                    self._log(f"spool 쓰기 실패({buf_attr}): {exc}")
 
     def _rewrite_spool(self, path: Path, rows: Sequence[dict]) -> None:
         """파일을 ``rows`` 로 원자적으로 바꾼다(tmp + ``os.replace``). 비면 지운다."""
@@ -979,27 +1089,62 @@ class KiwoomRealtimeCollector:
         path = self._spool_path(buf_attr)
         if path is None:
             return
-        try:
-            path.unlink(missing_ok=True)
-            self._spooled[buf_attr] = 0
-        except OSError as exc:
-            # 이미 들어간 행이 파일에 남았다 — 다음 쓰기에서 통째로 다시 써서 중복을 없앤다.
-            self._spooled[buf_attr] = self._SPOOL_DIRTY
-            if self._log:
-                self._log(f"spool 삭제 실패({buf_attr}): {exc}")
+        with self._spool_lock:
+            if self._spool_fenced:   # 비상 스풀 파일을 지우면 안 된다(_emergency_spool)
+                return
+            try:
+                path.unlink(missing_ok=True)
+                self._spooled[buf_attr] = 0
+            except OSError as exc:
+                # 이미 들어간 행이 파일에 남았다 — 다음 쓰기에서 통째로 다시 써서 중복을 없앤다.
+                self._spooled[buf_attr] = self._SPOOL_DIRTY
+                if self._log:
+                    self._log(f"spool 삭제 실패({buf_attr}): {exc}")
+
+    def _emergency_spool(self, reason: str) -> None:
+        """루프 스레드에서, 종료 flush 가 시한 안에 안 끝났을 때 — 버퍼 전부를 스풀 파일로 통째로 쓴다.
+
+        DB 스레드가 아직 걸려 있으니 그 결과는 반영되지 않는다. 버퍼에는 진행 중 스냅숏(반영 전이라 아직
+        앞부분에 있다)과 그 뒤 행이 모두 있으므로, 버퍼 전체 = "들어갔다고 확인 못 한 행 전부"다. 파일을 넘겨받은
+        뒤(fenced)에는 DB 스레드가 스풀을 더 건드리지 않는다 — 늦게 성공한 insert 가 지우거나 덧붙이지 못한다.
+        그 경우 다음 프로세스가 이미 들어간 행을 다시 넣지만 insert 는 충돌 시 무시·덮어쓰기라 멱등이다(유실보다 낫다).
+        quote_events 는 예전처럼 스풀하지 않는다.
+        """
+        if self._log:
+            self._log(f"[경보] {reason} — DB 스레드를 두고 버퍼를 스풀에 남긴다")
+        with self._spool_lock:
+            self._spool_fenced = True
+            for buf_attr in self._SPOOL_FILES:
+                rows = list(getattr(self, buf_attr))
+                path = self._spool_path(buf_attr)
+                if path is None:
+                    if rows and self._log:
+                        self._log(f"[경보] spool_dir 없음 — {buf_attr} {len(rows)}건을 남기지 못한다")
+                    continue
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    self._rewrite_spool(path, rows)
+                    if rows and self._log:
+                        self._log(f"비상 spool({buf_attr}): {len(rows)}건 → {path}")
+                except OSError as exc:
+                    if self._log:
+                        self._log(f"비상 spool 쓰기 실패({buf_attr}): {exc}")
 
     def _rollback_quietly(self) -> None:
         with contextlib.suppress(Exception):
             self._conn.rollback()
 
     def _isolate_poison(
-        self, buf_attr: str, insert_fn: Any, counter: str, batch: list[dict], exc: BaseException,
-    ) -> bool:
+        self, buf_attr: str, insert_fn: Any, batch: list[dict], exc: BaseException,
+    ) -> tuple[bool, int, list[dict]]:
         """결정적 insert 오류 — 배치를 반씩 쪼개 넣어 범인 행만 격리 파일로 빼고 나머지는 넣는다(A-09).
 
         예전엔 모든 오류를 순단으로 봐서 불량 행 하나가 섞인 배치가 flush 마다 실패·재연결·스풀을 영원히
         반복했고 버퍼는 계속 자랐다. 쪼개는 도중 순단이 나면 거기서 멈춘다: 이미 들어간 행·격리한 행만 빼고
-        나머지는 순서대로 버퍼에 남겨 기존 순단 경로(스풀·재연결)로 넘긴다. 돌려주는 값은 ``_try`` 와 같다.
+        나머지는 순서대로 버퍼에 남겨 기존 순단 경로(스풀·재연결)로 넘긴다.
+
+        DB 스레드에서 돈다(#25) — 버퍼·통계는 건드리지 않고 ``(성공 여부, 저장 건수, 남길 행)`` 을 돌려준다.
+        루프 스레드의 :meth:`_apply_flush` 가 버퍼 앞의 배치 자리를 "남길 행"으로 바꾸고 건수를 더한다.
         """
         self._rollback_quietly()
         stored = 0
@@ -1028,15 +1173,13 @@ class KiwoomRealtimeCollector:
                         pending.extend(batch[a:b])
 
         _bisect(0, len(batch), exc)
-        setattr(self, counter, getattr(self, counter) + stored)
         self._quarantine(buf_attr, poison)
 
-        buf = getattr(self, buf_attr)
-        buf[: len(batch)] = pending        # 배치는 버퍼의 앞부분 — 그 뒤에 붙은 행은 건드리지 않는다
-        if buf:
-            # 앞에서 빠진 행이 있어 파일이 더는 버퍼의 앞부분이 아니다 — 통째로 다시 쓴다(#19 불변식).
+        # 버퍼에서 배치 자리는 pending 으로 바뀐다(_apply_flush). 그 뒤에 붙은 행은 아직 파일에 없으니
+        # 파일 = pending 이면 "파일 == 버퍼 앞부분" 이 지켜진다 — 앞에서 행이 빠졌으므로 통째로 다시 쓴다(#19).
+        if pending:
             self._spooled[buf_attr] = self._SPOOL_DIRTY
-            self._write_spool(buf_attr, buf)
+            self._write_spool(buf_attr, pending)
         else:
             self._clear_spool(buf_attr)
         if self._log:
@@ -1047,8 +1190,8 @@ class KiwoomRealtimeCollector:
                 self._log(f"insert 실패({buf_attr}), 격리 도중 순단 — 남은 {len(pending)}건 보존·재연결 시도: "
                           f"{transient[0]}")
             self._reconnect_db()
-            return False
-        return True
+            return False, stored, pending
+        return True, stored, pending
 
     def _quarantine_path(self, buf_attr: str) -> Path | None:
         if not self._spool_dir:
@@ -1135,54 +1278,222 @@ class KiwoomRealtimeCollector:
             if self._log and rows:
                 self._log(f"spool 복구({buf_attr}): {len(rows)}건 되살림")
 
+    #: DB 로 가는 버퍼 → (store 의 insert 함수 이름, 저장 건수 통계). 순서가 곧 insert 순서다.
+    _DB_BUFS: ClassVar[tuple[tuple[str, str, str], ...]] = (
+        ("_tick_buf", "insert_ticks", "ticks_stored"),
+        ("_quote_buf", "insert_quotes", "quotes_stored"),
+        ("_vi_buf", "insert_vi_events", "vi_stored"),
+    )
+
+    # flush 는 세 단계다(#25, audit P10). 예전엔 1.5초마다 이벤트 루프 안에서 insert 를 동기로 불러서,
+    # DB 가 느린 만큼(체크포인트·순단 직전) 프레임 수신과 PING 응답이 멈췄다.
+    #   1) 루프 스레드: 버퍼마다 지금까지 쌓인 행을 복사한다(_take_flush_snapshot). 버퍼는 그대로 둔다.
+    #   2) DB 스레드: 복사본으로 insert·스풀·재연결만 한다(_flush_io). 버퍼·통계는 건드리지 않는다.
+    #   3) 루프 스레드: 성공한 버퍼에서 앞의 스냅숏 길이만큼 지우고 통계를 더한다(_apply_flush).
+    # 버퍼 앞을 지우는 곳은 3) 뿐이고 flush 는 한 번에 하나라, 3) 시점의 buf[:len(스냅숏)] 은 스냅숏과
+    # 같다 — 그사이 _handle_raw 가 붙인 행은 그 뒤에 그대로 남는다(유실·중복·순서 뒤바뀜 없음).
+    # 순단으로 실패하면 버퍼를 아예 안 건드리므로 "되돌려 넣기"가 필요 없다. 불량 행 격리(#31) 뒤에는
+    # 배치 자리를 아직 못 넣은 행으로 바꾼다 — 역시 앞부분만 바뀌고 뒤에 붙은 행은 그대로다.
+
+    def _take_flush_snapshot(self) -> dict[str, list[dict]]:
+        """루프 스레드에서 — 버퍼마다 지금 쌓인 행의 복사본. quote_events 가 꺼져 있으면 빈 목록."""
+        snap: dict[str, list[dict]] = {
+            attr: list(getattr(self, attr)) for attr, _fn, _counter in self._DB_BUFS}
+        snap["_qevent_buf"] = list(self._qevent_buf) if self._quote_events_on else []
+        return snap
+
+    def _flush_io(self, snap: Mapping[str, list[dict]]) -> dict[str, Any]:
+        """DB 스레드에서 — 스냅숏을 insert 하고(실패하면 스풀·재연결) 결과만 돌려준다.
+
+        DB 순단에 견딘다: insert 가 실패하면 배치는 버퍼에 그대로 남고(유실 방지), spool_dir 가 있으면
+        디스크에도 미러링해 프로세스가 죽어도 살아남게 하고, 커넥션을 재생성해 다음 flush 에서 재시도한다.
+        결과: 버퍼마다 :meth:`_insert_or_spool` 의 튜플, ``_qevent_buf`` 는 :meth:`_insert_quote_events_io` 결과.
+        """
+        from . import store
+
+        if self._conn is None:
+            self._reconnect_db()
+        self._prepare_conn()
+        res: dict[str, Any] = {}
+        for attr, fn_name, _counter in self._DB_BUFS:
+            if self._spool_fenced:
+                # 종료 비상 스풀 뒤 — 버퍼는 이미 스풀에 있다. 더 넣지 않고 빨리 끝낸다.
+                res[attr] = (False, 0, None)
+                continue
+            try:
+                res[attr] = self._insert_or_spool(attr, getattr(store, fn_name), snap[attr])
+            except Exception as exc:  # noqa: BLE001 — 예상 못 한 예외: 이 버퍼만 실패로, 나머지는 계속
+                # 스풀 파일이 어디까지 써졌는지 모른다 — 다음 쓰기에서 통째로 다시 쓴다(원자적).
+                self._spooled[attr] = self._SPOOL_DIRTY
+                if self._log:
+                    self._log(f"[경보] flush 예외({attr}) — 버퍼는 그대로 두고 다음 flush 에서 재시도: {exc}")
+                res[attr] = (False, 0, None)
+        db_ok = res["_tick_buf"][0] and res["_quote_buf"][0]
+        try:
+            res["_qevent_buf"] = self._insert_quote_events_io(snap["_qevent_buf"], db_ok=db_ok)
+        except Exception as exc:  # noqa: BLE001 — 부가 수집: 들고만 있는다(상한 자르기)
+            if self._log:
+                self._log(f"quote_events flush 예외: {exc}")
+            res["_qevent_buf"] = ("held", None) if snap["_qevent_buf"] else None
+        return res
+
+    def _insert_or_spool(
+        self, buf_attr: str, insert_fn: Any, batch: list[dict],
+    ) -> tuple[bool, int, list[dict] | None]:
+        """한 버퍼의 스냅숏을 insert → ``(성공 여부, 저장 건수, 배치 자리에 남길 행)``.
+
+        남길 행이 None 이면 버퍼를 그대로 둔다(순단: 스풀에 미러링·재연결하고 다음 flush 에서 재시도).
+        성공이면 ``[]``(배치를 지운다), 불량 행 격리 뒤면 아직 못 넣은 행(:meth:`_isolate_poison`).
+        """
+        if not batch:
+            return True, 0, []
+        if self._conn is None:
+            # 콜드 스타트(아직 한 번도 연결 못 함)나 재연결이 방금 또 실패한
+            # 경우 — insert 를 시도할 커넥션 자체가 없다. 그렇다고 그냥
+            # 넘어가면 spool_dir 가 있어도 디스크에 안 쓰여서, 이 상태로
+            # 프로세스가 죽으면 스풀도 못 건진 채 버퍼가 통째로 날아간다
+            # (실전 통합 테스트 2026-09-11 에서 발견 — 단위 테스트는 전부
+            # `self._conn` 에 죽은 커넥션 객체를 넣어 검증해서 이 None
+            # 경로를 못 잡았다). insert 실패와 동일하게 스풀에 미러링한다.
+            self._write_spool(buf_attr, batch)
+            return False, 0, None
+        try:
+            n = insert_fn(self._conn, batch)
+        except Exception as exc:  # noqa: BLE001 — DB 순단: 배치 보존 후 재연결
+            if _is_poison_error(exc):   # 같은 행이면 매번 실패 — 재시도 대신 격리(A-09)
+                return self._isolate_poison(buf_attr, insert_fn, batch, exc)
+            if self._log:
+                self._log(f"insert 실패({buf_attr}), 배치 {len(batch)}건 보존·재연결 시도: {exc}")
+            self._write_spool(buf_attr, batch)
+            self._reconnect_db()  # 버퍼는 그대로 두어 다음 flush 에서 재시도(순서 유지)
+            return False, 0, None
+        self._clear_spool(buf_attr)
+        return True, n, []
+
+    def _apply_flush(self, snap: Mapping[str, list[dict]], res: Mapping[str, Any]) -> None:
+        """루프 스레드에서 — insert 된 스냅숏만큼 버퍼 앞을 지우고 통계를 더한다."""
+        for attr, _fn, counter in self._DB_BUFS:
+            _ok, stored, keep = res[attr]
+            if keep is not None:
+                # 배치(= 버퍼 앞 len(스냅숏) 행) 자리를 남길 행으로 바꾼다. 그 뒤에 붙은 행은 그대로다.
+                getattr(self, attr)[: len(snap[attr])] = keep
+            # keep 이 None(순단)이면 버퍼(스냅숏 + 그 뒤 새 행)를 그대로 두고 다음 flush 에서 재시도한다.
+            setattr(self, counter, getattr(self, counter) + stored)
+        self._apply_quote_events(len(snap["_qevent_buf"]), res["_qevent_buf"])
+
     def _flush(self) -> None:
+        """flush 한 번을 **호출한 스레드에서** 끝까지 한다(테스트·sqlite 루프 안 경로).
+
+        이벤트 루프 안에서는 :meth:`_flush_async` 를 쓴다. DB 스레드의 flush 가 진행 중이면 같은
+        커넥션을 동시에 쓰게 되므로 거부한다.
+        """
         if not self._store:
             self._tick_buf.clear()
             self._quote_buf.clear()
             self._qevent_buf.clear()
             self._vi_buf.clear()
             return
-        from .store import insert_quotes, insert_ticks, insert_vi_events
+        if self._flush_pending is not None:
+            raise RuntimeError("DB 스레드의 flush 가 진행 중이다 — _flush_async 로 기다려라")
+        snap = self._take_flush_snapshot()
+        self._apply_flush(snap, self._flush_io(snap))
 
-        # DB 순단에 견딘다: insert 가 실패하면 배치를 버퍼에 되돌리고(유실 방지)
-        # + spool_dir 가 있으면 디스크에도 미러링해 프로세스가 죽어도 살아남게
-        # 하고, 커넥션을 재생성해 다음 flush 에서 재시도한다. flush 루프는
-        # 죽지 않는다.
-        def _try(buf_attr: str, insert_fn: Any, counter: str) -> bool:
-            buf = getattr(self, buf_attr)
-            if not buf:
-                return True
-            if self._conn is None:
-                # 콜드 스타트(아직 한 번도 연결 못 함)나 재연결이 방금 또 실패한
-                # 경우 — insert 를 시도할 커넥션 자체가 없다. 그렇다고 그냥
-                # 넘어가면 spool_dir 가 있어도 디스크에 안 쓰여서, 이 상태로
-                # 프로세스가 죽으면 스풀도 못 건진 채 버퍼가 통째로 날아간다
-                # (실전 통합 테스트 2026-09-11 에서 발견 — 단위 테스트는 전부
-                # `self._conn` 에 죽은 커넥션 객체를 넣어 검증해서 이 None
-                # 경로를 못 잡았다). insert 실패와 동일하게 스풀에 미러링한다.
-                self._write_spool(buf_attr, buf)
-                return False
-            batch = list(buf)
+    async def _flush_async(self) -> None:
+        """flush 한 번 — DB I/O 는 루프 밖 전용 스레드에서, 버퍼 반영은 루프 스레드에서.
+
+        single-flight: 앞 flush 가 아직 돌면(취소된 flusher 가 남긴 것 포함) 그것이 끝나고 반영될 때까지
+        기다린다. 반영은 I/O future 의 콜백이 하므로, 이 코루틴이 취소돼도 I/O 결과는 버려지지 않는다.
+        """
+        while self._flush_pending is not None:
+            await self._await_flush(self._flush_pending)
+        if not self._store or not self._offload_db:
+            self._flush()
+            return
+        loop = asyncio.get_running_loop()
+        snap = self._take_flush_snapshot()
+        done: asyncio.Future = loop.create_future()
+        self._flush_pending = done
+        self._flush_started = time.monotonic()
+        self._stall_warned = False
+        try:
+            io = loop.run_in_executor(self._db_executor(), self._flush_io, snap)
+        except BaseException:
+            self._flush_pending = None
+            done.set_result(None)
+            raise
+
+        def _finish(fut: asyncio.Future) -> None:
             try:
-                setattr(self, counter, getattr(self, counter) + insert_fn(self._conn, batch))
-                buf.clear()
-                self._clear_spool(buf_attr)
-                return True
-            except Exception as exc:  # noqa: BLE001 — DB 순단: 배치 보존 후 재연결
-                if _is_poison_error(exc):   # 같은 행이면 매번 실패 — 재시도 대신 격리(A-09)
-                    return self._isolate_poison(buf_attr, insert_fn, counter, batch, exc)
-                if self._log:
-                    self._log(f"insert 실패({buf_attr}), 배치 {len(batch)}건 보존·재연결 시도: {exc}")
-                self._write_spool(buf_attr, batch)
-                self._reconnect_db()  # 버퍼는 그대로 두어 다음 flush 에서 재시도(순서 유지)
-                return False
+                if fut.cancelled():
+                    self._log("flush I/O 취소됨 — 버퍼는 그대로 두고 다음 flush 에서 재시도")
+                elif fut.exception() is not None:
+                    # 스풀·격리가 어디까지 됐는지 모른다 — 다음 쓰기가 파일을 통째로 다시 쓰게 한다.
+                    for buf_attr in self._SPOOL_FILES:
+                        self._spooled[buf_attr] = self._SPOOL_DIRTY
+                    self._log(f"flush I/O 예외 — 버퍼는 그대로 두고 다음 flush 에서 재시도: "
+                              f"{fut.exception()}")
+                else:
+                    self._apply_flush(snap, fut.result())
+                if self._stall_warned:
+                    self._log(f"flush 지연 해소 — "
+                              f"{time.monotonic() - self._flush_started:.1f}초 걸림")
+            finally:
+                self._flush_pending = None
+                if not done.done():
+                    done.set_result(None)
 
-        if self._conn is None:
-            self._reconnect_db()
-        ok_ticks = _try("_tick_buf", insert_ticks, "ticks_stored")
-        ok_quotes = _try("_quote_buf", insert_quotes, "quotes_stored")
-        _try("_vi_buf", insert_vi_events, "vi_stored")
-        self._flush_quote_events(db_ok=ok_ticks and ok_quotes)
+        io.add_done_callback(_finish)
+        await self._await_flush(done)
+
+    async def _await_flush(self, fut: asyncio.Future) -> None:
+        """진행 중 flush 를 기다린다. flush 주기의 N배를 넘기면 경보를 한 번(그 flush 당 한 번) 찍는다.
+
+        DB 가 걸리면 flush 루프는 여기서 조용히 멈춘다 — 그 사이 행은 메모리에만 쌓이므로 드러내야 한다.
+        끝나면 :meth:`_flush_async` 의 콜백이 "지연 해소"를 찍는다.
+        """
+        limit = self._flush_interval * _FLUSH_STALL_WARN_INTERVALS
+        left = max(0.0, limit - (time.monotonic() - self._flush_started))
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout=left)
+            return
+        except asyncio.TimeoutError:
+            pass
+        if not self._stall_warned:
+            self._stall_warned = True
+            self._log(f"[경보] flush 가 {time.monotonic() - self._flush_started:.1f}초째 안 끝남"
+                      f"(주기 {self._flush_interval:g}초) — DB 지연·락 대기 의심. 버퍼 "
+                      f"틱 {len(self._tick_buf):,} · 호가 {len(self._quote_buf):,}")
+        await asyncio.shield(fut)
+
+    def _db_executor(self) -> ThreadPoolExecutor:
+        """DB 전용 스레드 하나(지연 생성). 작업은 제출 순서대로 한 번에 하나씩 돈다."""
+        if self._db_pool is None:
+            self._db_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="collector-db")
+        return self._db_pool
+
+    def _shutdown_db_pool(self) -> None:
+        # 진행 중인 I/O 가 남았으면(종료 flush 자체가 취소된 경우) 스레드를 그대로 둔다 — 끝나면 반영되고,
+        # 인터프리터 종료 때 합류한다. 여기서 기다리면 이벤트 루프가 막힌다.
+        if self._flush_pending is not None:
+            return
+        conn, own = self._conn, self._own_conn
+        if own:
+            # 재연결로 만든 커넥션은 이 수집기 몫이라 여기서 닫는다. 그 커넥션을 만든 스레드에서 닫는다
+            # (sqlite 는 다른 스레드에서 닫기를 거부한다) — DB 스레드가 있으면 거기에 마지막 작업으로 넣는다.
+            self._conn = None
+            self._own_conn = False
+
+        def _close() -> None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+        if self._db_pool is not None:
+            if own and conn is not None:
+                self._db_pool.submit(_close)
+            self._db_pool.shutdown(wait=False)
+            self._db_pool = None
+        elif own and conn is not None:
+            _close()
 
     #: DB 순단 동안 들고 있을 quote_events 상한 — 스풀하지 않으므로 메모리만 지킨다.
     #: 09-10 기준 키 하나 하루 ~170만 건(초당 ~70건)이라 20만 건 ≈ 45분.
@@ -1197,35 +1508,53 @@ class KiwoomRealtimeCollector:
         커넥션을 흔든다). 트랜잭션만 롤백하고 버퍼는 상한까지 들고 있다가 다음 flush 에
         재시도한다. 틱·호가는 들어갔는데 이것만 연속 실패하면(테이블·권한 문제) 이 프로세스
         에서는 끄고 크게 한 번 남긴다 — 틱 수집이 부가 수집 때문에 흔들리면 본말전도다.
+
+        flush 안에서는 I/O(:meth:`_insert_quote_events_io`, DB 스레드)와 반영
+        (:meth:`_apply_quote_events`, 루프 스레드)으로 나뉘어 돈다. 이 메서드는 둘을 이어 부른다.
         """
-        buf = self._qevent_buf
-        if not self._quote_events_on or not buf:
-            return
+        batch = list(self._qevent_buf) if self._quote_events_on else []
+        self._apply_quote_events(len(batch), self._insert_quote_events_io(batch, db_ok=db_ok))
+
+    def _insert_quote_events_io(self, batch: list[dict], *, db_ok: bool) -> tuple[str, Any] | None:
+        """DB 스레드에서 — ``None``(할 일 없음)·``("held", None)``·``("ok", 건수)``·``("fail", 예외)``."""
+        if not batch:
+            return None
         if self._conn is None or not db_ok:
-            if len(buf) > self._QEVENT_BUF_CAP:
-                del buf[: len(buf) - self._QEVENT_BUF_CAP]
-            return
+            return ("held", None)
         from .store import insert_quote_events
 
-        batch = list(buf)
         try:
-            self.quote_events_stored += insert_quote_events(self._conn, batch)
-            buf.clear()
-            self._qevent_failures = 0
+            return ("ok", insert_quote_events(self._conn, batch))
         except Exception as exc:  # noqa: BLE001 — 부가 수집: 틱 경로로 번지지 않게
             with contextlib.suppress(Exception):
                 self._conn.rollback()
+            return ("fail", exc)
+
+    def _apply_quote_events(self, n: int, outcome: tuple[str, Any] | None) -> None:
+        """루프 스레드에서 — quote_events 결과를 버퍼·통계에 반영한다(상한 자르기 포함)."""
+        if outcome is None:
+            return
+        kind, value = outcome
+        buf = self._qevent_buf
+        if kind == "ok":
+            del buf[:n]
+            self.quote_events_stored += value
+            self._qevent_failures = 0
+            return
+        if kind == "fail":
             self._qevent_failures += 1
-            if len(buf) > self._QEVENT_BUF_CAP:
-                del buf[: len(buf) - self._QEVENT_BUF_CAP]
-            if self._qevent_failures >= self._QEVENT_MAX_FAILURES:
-                self._quote_events_on = False
-                buf.clear()
-                if self._log:
-                    self._log(f"[경보] quote_events insert {self._qevent_failures}회 연속 실패 — "
-                              f"이 프로세스에서 끈다(틱·호가 수집은 계속): {exc}")
-            elif self._log:
-                self._log(f"quote_events insert 실패({self._qevent_failures}): {exc}")
+        if len(buf) > self._QEVENT_BUF_CAP:
+            del buf[: len(buf) - self._QEVENT_BUF_CAP]
+        if kind != "fail":
+            return
+        if self._qevent_failures >= self._QEVENT_MAX_FAILURES:
+            self._quote_events_on = False
+            buf.clear()
+            if self._log:
+                self._log(f"[경보] quote_events insert {self._qevent_failures}회 연속 실패 — "
+                          f"이 프로세스에서 끈다(틱·호가 수집은 계속): {value}")
+        elif self._log:
+            self._log(f"quote_events insert 실패({self._qevent_failures}): {value}")
 
     async def _sleep_or_stop(self, seconds: float) -> None:
         with contextlib.suppress(asyncio.TimeoutError):
@@ -1252,6 +1581,9 @@ class DualKeyCollector:
     def __init__(self, primary: KiwoomRealtimeCollector, secondary: KiwoomRealtimeCollector) -> None:
         self._a = primary
         self._b = secondary
+        # 겹침 검사(have)와 A→B 넘김 사이에도 await 가 있다 — 두 태스크가 같은 종목을 A·B 양쪽에
+        # 붙이지 않게 래퍼 단위로도 직렬화한다. 정원 한도 자체는 각 수집기의 락이 지킨다(바깥→안 순서 고정).
+        self._sub_lock = _LoopLock()
 
     # ------------------------------------------------------------- 통계(합산)
 
@@ -1308,22 +1640,24 @@ class DualKeyCollector:
 
     async def add_codes(self, codes: Sequence[str]) -> tuple[list[str], list[str]]:
         """이미 구독 중인 건 제외하고, A 먼저 채우고 남으면 B 로 넘긴다."""
-        have = set(self.subscribed_codes)
-        new = [str(c) for c in dict.fromkeys(codes) if str(c) not in have]
-        if not new:
-            return [], []
-        added_a, rejected_a = await self._a.add_codes(new)
-        if not rejected_a:
-            return added_a, []
-        added_b, rejected_b = await self._b.add_codes(rejected_a)
-        return [*added_a, *added_b], rejected_b
+        async with self._sub_lock.get():
+            have = set(self.subscribed_codes)
+            new = [str(c) for c in dict.fromkeys(codes) if str(c) not in have]
+            if not new:
+                return [], []
+            added_a, rejected_a = await self._a.add_codes(new)
+            if not rejected_a:
+                return added_a, []
+            added_b, rejected_b = await self._b.add_codes(rejected_a)
+            return [*added_a, *added_b], rejected_b
 
     async def remove_codes(self, codes: Sequence[str]) -> list[str]:
         """각 종목이 실제로 붙어있는 쪽(A 또는 B)에서 내린다."""
-        removed_a = await self._a.remove_codes(codes)
-        remaining = [c for c in codes if c not in removed_a]
-        removed_b = await self._b.remove_codes(remaining) if remaining else []
-        return [*removed_a, *removed_b]
+        async with self._sub_lock.get():
+            removed_a = await self._a.remove_codes(codes)
+            remaining = [c for c in codes if c not in removed_a]
+            removed_b = await self._b.remove_codes(remaining) if remaining else []
+            return [*removed_a, *removed_b]
 
     # ------------------------------------------------------------- 실행
 
