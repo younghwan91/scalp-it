@@ -167,6 +167,7 @@ D2~D8을 지우기 전에, 그 함수가 잠긴 사전등록(`docs/research/manj
   dry-run에서는 드러나지 않는다.
 - 선택지: (a) 불타기를 끈다(`pyramid_arms` 비움) — 가드가 정본. (b) 이 실행기가 연 포지션의 종목만 추가매수에서 가드 예외로 둔다
   (예외 집합은 실행기가 관리, 계좌의 다른 보유는 계속 차단). (c) 현 상태 유지 — 불타기는 사실상 죽은 기능.
+- **결정(2026-12-07): (b)**. 실행기 자기 포지션의 추가매수만, 계좌 수량 = 실행기 수량일 때 통과(환경변수·세션 시작 보유는 절대 차단) — `KiwoomOrderClient._own_add_on_reason`.
 - `--confirm-real` 재개(PROMOTION_CHECKLIST) 전에 정해야 한다. 이슈: [#27](https://github.com/younghwan91/scalp-it/issues/27)
 
 ### 5.2 장중 REG 응답 짝짓기 실서버 스모크
