@@ -52,8 +52,9 @@ class _Code:
     min_px: float = float("inf")
     buys: deque = field(default_factory=deque)          # (초, 수량) 최근 10초 매수 체결
     flow: deque = field(default_factory=deque)          # (초, 매수대금, 매도대금) 최근 3초
-    st_secs: list[int] = field(default_factory=list)
-    st_vals: list[float] = field(default_factory=list)
+    # 체결강도 이력 — 30초 창. s−30 이하 중 마지막 1개(ago 조회용)만 남기고 잘라낸다(_finalize).
+    st_secs: deque[int] = field(default_factory=deque)
+    st_vals: deque[float] = field(default_factory=deque)
     pending: dict | None = None
     open: dict | None = None
     free: int = -1
@@ -67,7 +68,9 @@ class TigerShadow:
         self.sink = sink
         self.min_rows = min_quantile_rows
         self.codes: dict[str, _Code] = {}
-        self._dstr_rows: list[float] = []
+        # 그날 결정 행 dstr30 전부. _dstr_sorted 는 정렬된 몫, _dstr_new 는 아직 안 합친 몫(분이 바뀔 때 합친다).
+        self._dstr_sorted: list[float] = []
+        self._dstr_new: list[float] = []
         self._q_minute = -1
         self._q_value = float("inf")
 
@@ -124,7 +127,7 @@ class TigerShadow:
         minute = sec // 60
         if minute != self._q_minute:
             self._q_minute = minute
-            vals = sorted(self._dstr_rows)
+            vals = self._sorted_dstr()
             if len(vals) >= self.min_rows:
                 k = Q_SIG * (len(vals) - 1)
                 lo = int(k)
@@ -133,6 +136,22 @@ class TigerShadow:
             else:
                 self._q_value = float("inf")
         return self._q_value
+
+    def _add_dstr(self, v: float) -> None:
+        self._dstr_new.append(v)
+
+    def _sorted_dstr(self) -> list[float]:
+        """그날 dstr30 전부의 정렬본 — 예전 `sorted(_dstr_rows)` 와 같은 리스트.
+
+        새 몫만 이어 붙여 다시 sort 한다. timsort 는 이미 정렬된 앞부분을 한 run 으로 보고 새 몫과 병합만 하므로
+        매분 O(n log n) 전체 정렬이 아니라 O(n + b log b) 다. 안정 정렬이라 같은 값(0.0/−0.0)의 순서도 입력 순서
+        그대로여서 결과가 예전과 비트 단위로 같다. 분위 수식은 np.quantile(linear) 과 끝자리가 다를 수 있어 그대로 둔다.
+        """
+        if self._dstr_new:
+            self._dstr_sorted += self._dstr_new
+            self._dstr_sorted.sort()
+            self._dstr_new = []
+        return self._dstr_sorted
 
     def _rank(self, code: str) -> int:
         mine = self.codes[code].cumval
@@ -146,6 +165,10 @@ class TigerShadow:
         if st.strength == st.strength:
             st.st_secs.append(s)
             st.st_vals.append(st.strength)
+        # 30초 창: 이후 조회는 모두 s 이상에서 s'−30 ≥ s−30 을 찾으므로, s−30 이하 중 마지막 1개보다 앞은 다시 쓰이지 않는다.
+        while len(st.st_secs) >= 2 and st.st_secs[1] <= s - 30:
+            st.st_secs.popleft()
+            st.st_vals.popleft()
         st.flow.append((s, st.buyval, st.sellval))
         while st.flow and st.flow[0][0] < s - 2:
             st.flow.popleft()
@@ -201,7 +224,7 @@ class TigerShadow:
         ago = st.st_vals[i - 1] if i else float("nan")
         dstr30 = st.strength - ago
         if dstr30 == dstr30:
-            self._dstr_rows.append(dstr30)
+            self._add_dstr(dstr30)
         if st.pending is not None or st.open is not None or s < st.free:
             return
         buy3 = sum(b for _, b, _ in st.flow)
