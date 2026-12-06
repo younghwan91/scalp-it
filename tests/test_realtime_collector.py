@@ -790,8 +790,8 @@ def test_dual_key_run_propagates_exception_from_either_side():
 
     a, b = _Boom(), _FakeSubCollector()
     with pytest.raises(RuntimeError, match="소켓 죽음"):
-        asyncio.run(DualKeyCollector(a, b).run())
-    assert b.ran_with is None or True  # b 도 gather 로 같이 돌았다(예외는 나중에 raise)
+        asyncio.run(DualKeyCollector(a, b).run(duration=5))
+    assert b.ran_with == 5  # b 도 gather 로 같이 돌았다(예외는 나중에 raise)
 
 
 # ------------------------------------------ 빈 목록으로 시작하는 커넥션(듀얼키 B)
@@ -1122,3 +1122,140 @@ def test_non_vi_frames_are_not_dumped():
         {"type": "0B", "item": "005930", "values": {"20": "093001", "10": "+1000"}}]}))
     assert not [m for m in logs if m.startswith("[VI원문")]
     assert c.vi_raw_dumped == 0
+
+
+# ----- 장중 add_codes·remove_codes 직렬화 (audit A-11) ---------------------------------
+
+
+class _YieldingWS:
+    """send 마다 루프에 양보하는 가짜 소켓 — 실제 소켓처럼 REG 전송 중에 다른 태스크가 끼어든다."""
+
+    def __init__(self):
+        self.sent: list[dict] = []
+
+    async def send(self, data):
+        import asyncio
+
+        await asyncio.sleep(0)
+        self.sent.append(json.loads(data))
+
+
+def _replay(sent: list[dict], start: list[str]) -> list[str]:
+    """보낸 REG·REMOVE 를 순서대로 재생해 서버가 보는 등록 목록을 복원한다."""
+    subs = list(start)
+    for msg in sent:
+        items = msg["data"][0]["item"]
+        if msg["trnm"] == "REG":
+            subs.extend(items)
+        elif msg["trnm"] == "REMOVE":
+            subs = [c for c in subs if c not in items]
+    return subs
+
+
+def _live_collector(have: list[str], *, reg_limit: int = 8):
+    """0B+0D·reg_limit 8 → 정원 4. 소켓은 양보하는 가짜, DB 는 안 쓴다."""
+    c = KiwoomRealtimeCollector("tok", [], store=False, reg_limit=reg_limit, log=lambda m: None)
+    ws = _YieldingWS()
+    c._live_ws["1"] = (ws, list(have))
+    return c, ws
+
+
+def test_concurrent_add_codes_never_exceed_registration_limit():
+    """두 태스크가 같은 빈자리를 보고 둘 다 REG 하면 한도를 넘는다(TOCTOU) — 락이 막는다."""
+    import asyncio
+
+    c, ws = _live_collector(["000001", "000002"])   # 정원 4 중 2 사용 → 2자리
+
+    async def _go():
+        return await asyncio.gather(c.add_codes(["100001", "100002"]),
+                                    c.add_codes(["200001", "200002"]))
+
+    (ok1, rej1), (ok2, rej2) = asyncio.run(_go())
+    have = c._live_ws["1"][1]
+    assert len(have) == c.code_capacity == 4
+    assert ok1 == ["100001", "100002"] and rej1 == []      # 먼저 잡은 태스크가 2자리를 다 쓴다
+    assert ok2 == [] and rej2 == ["200001", "200002"]       # 뒤 태스크는 줄어든 자리를 보고 거절
+    assert c.rejected_codes == ["200001", "200002"]
+    assert c.added_codes == ["100001", "100002"]
+    assert [m["trnm"] for m in ws.sent] == ["REG"]           # 거절분은 REG 를 보내지 않는다
+    assert _replay(ws.sent, ["000001", "000002"]) == have
+
+
+def test_concurrent_add_codes_many_tasks_stay_within_limit():
+    import asyncio
+
+    c, ws = _live_collector([])
+
+    async def _go():
+        return await asyncio.gather(*(c.add_codes([f"{i:06d}"]) for i in range(10)))
+
+    results = asyncio.run(_go())
+    have = c._live_ws["1"][1]
+    assert len(have) == 4 and len(set(have)) == 4
+    assert sum(len(ok) for ok, _ in results) == 4
+    assert sorted(c.rejected_codes) == sorted({f"{i:06d}" for i in range(10)} - set(have))
+    assert sorted(_replay(ws.sent, [])) == sorted(have)
+
+
+def test_remove_and_add_interleaving_stays_consistent():
+    """정원이 꽉 찬 상태에서 해제와 추가가 겹쳐도 have 와 서버가 본 등록 목록이 같다."""
+    import asyncio
+
+    start = ["000001", "000002", "000003", "000004"]
+    c, ws = _live_collector(start)
+
+    async def _go():
+        return await asyncio.gather(c.remove_codes(["000001"]),
+                                    c.add_codes(["100001", "100002"]),
+                                    c.remove_codes(["000002"]),
+                                    c.add_codes(["200001"]))
+
+    removed1, (ok1, rej1), removed2, (ok2, rej2) = asyncio.run(_go())
+    have = c._live_ws["1"][1]
+    # 태스크는 시작 순서대로 락을 잡는다: 해제 1 → 추가(1자리) → 해제 1 → 추가(1자리)
+    assert removed1 == ["000001"] and removed2 == ["000002"]
+    assert ok1 == ["100001"] and rej1 == ["100002"]
+    assert ok2 == ["200001"] and rej2 == []
+    assert len(have) == 4 and len(set(have)) == 4
+    assert c.rejected_codes == ["100002"]
+    assert _replay(ws.sent, start) == have
+
+
+def test_add_codes_lock_survives_separate_event_loops():
+    """수집기는 루프 밖에서 만들어진다 — 다른 asyncio.run 에서 다시 써도 락이 깨지지 않는다."""
+    import asyncio
+
+    c, _ = _live_collector([])
+
+    async def _go(prefix):
+        return await asyncio.gather(c.add_codes([f"{prefix}1"]), c.add_codes([f"{prefix}2"]))
+
+    asyncio.run(_go("10000"))
+    asyncio.run(_go("20000"))
+    assert c._live_ws["1"][1] == ["100001", "100002", "200001", "200002"]
+
+
+def test_dual_key_concurrent_adds_respect_each_side_and_never_double_subscribe():
+    """듀얼키: 정원은 키마다 — 양쪽 다 한도를 넘지 않고, 한 종목이 A·B 양쪽에 붙지 않는다."""
+    import asyncio
+
+    a, ws_a = _live_collector(["000001", "000002", "000003"])   # A 1자리
+    b, ws_b = _live_collector([])                                # B 4자리
+    dual = DualKeyCollector(a, b)
+
+    async def _go():
+        return await asyncio.gather(dual.add_codes(["100001", "100002", "100003"]),
+                                    dual.add_codes(["100003", "200001", "200002"]),
+                                    dual.add_codes(["300001", "300002"]))
+
+    results = asyncio.run(_go())
+    have_a, have_b = a._live_ws["1"][1], b._live_ws["1"][1]
+    assert len(have_a) <= 4 and len(have_b) <= 4
+    assert not set(have_a) & set(have_b)
+    assert len(have_a) + len(have_b) == 8
+    added = [c for ok, _ in results for c in ok]
+    rejected = [c for _, rej in results for c in rej]
+    assert len(added) == len(set(added)) == 5
+    assert rejected == ["300001", "300002"]   # 셋째 태스크 때는 A·B 모두 찼다
+    assert _replay(ws_a.sent, ["000001", "000002", "000003"]) == have_a
+    assert _replay(ws_b.sent, []) == have_b
