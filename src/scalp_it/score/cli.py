@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -17,6 +16,7 @@ import pandas as pd
 from ..adapters.db import connect, load_prices
 from ..adapters.news_db import connect_news, load_articles
 from ..events import extract_events
+from ..settings import environ_snapshot
 from .batch import score_articles
 from .cache import open_cache
 from .prefilter import prefilter_articles, prefilter_summary
@@ -65,7 +65,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
-    env = dict(os.environ)
+    env = environ_snapshot()
     if args.provider:
         env["SWING_LLM_PROVIDER"] = args.provider
     if args.model:

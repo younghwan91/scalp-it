@@ -36,7 +36,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import time
 from collections.abc import Callable
@@ -49,6 +48,9 @@ from kiwoom_client import KiwoomAPI, KiwoomAPIError
 from krx_quant_core.execution.kiwoom_spec import KIWOOM_BASE  # 실계좌 REST 베이스(정본은 코어)
 from krx_quant_core.execution.kiwoom_spec import strip_sign as _core_strip_sign
 
+# 이름의 정본은 settings — 이 모듈 전역 이름(_KEY_ENV 등)은 호환용으로 남긴다.
+from ..settings import KIWOOM_APP_KEY_ENV, KIWOOM_APP_SECRET_ENV, KiwoomSettings
+
 TOKEN_PATH = "/oauth2/token"
 
 #: 분봉 행이 담겨 오는 키.
@@ -58,8 +60,10 @@ THEME_GROUP_ROWS_KEY = "thema_grp"
 THEME_MEMBER_ROWS_KEY = "thema_comp_stk"
 
 _JSON_CT = "application/json;charset=UTF-8"
-_KEY_ENV = "KIWOOM_APP_KEY"
-_SECRET_ENV = "KIWOOM_APP_SECRET"
+#: 키움 REST 호출(httpx) 타임아웃(초) — 클라이언트를 주입하지 않을 때의 기본값.
+HTTP_TIMEOUT_S = 30.0
+_KEY_ENV = KIWOOM_APP_KEY_ENV
+_SECRET_ENV = KIWOOM_APP_SECRET_ENV
 
 
 class KiwoomError(Exception):
@@ -68,9 +72,9 @@ class KiwoomError(Exception):
 
 def api_credentials(env: dict | None = None) -> tuple[str, str]:
     """``KIWOOM_APP_KEY`` / ``KIWOOM_APP_SECRET`` 를 읽는다."""
-    source = os.environ if env is None else env
-    appkey = str(source.get(_KEY_ENV) or "").strip()
-    secret = str(source.get(_SECRET_ENV) or "").strip()
+    creds = KiwoomSettings.from_env(env)  # env 가 None 이면 호출 시점의 os.environ
+    appkey = creds.app_key.strip()
+    secret = creds.app_secret.strip()
     if not appkey or not secret:
         raise KiwoomError(
             "키움 인증 정보가 없다. KIWOOM_APP_KEY 와 KIWOOM_APP_SECRET 을 설정하라 "
@@ -258,7 +262,7 @@ class KiwoomClient:
             raise KiwoomError("인증 정보가 비어 있다.")
         self._appkey = appkey
         self._secretkey = secretkey
-        self._client = client or httpx.Client(timeout=30.0)
+        self._client = client or httpx.Client(timeout=HTTP_TIMEOUT_S)
         self._sleep = sleep
         self._max_retries = max(1, int(max_retries))
         self._sleeper = sleeper or time.sleep

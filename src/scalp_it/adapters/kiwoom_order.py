@@ -67,7 +67,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -109,6 +108,10 @@ from .kiwoom import (
     strip_sign,
 )
 
+# 환경변수 이름·읽기의 정본은 settings 다. 이름은 기존 import 경로(``kiwoom_order.HELD_CODES_ENV``)로도
+# 계속 노출한다.
+from ..settings import HELD_CODES_ENV, HELD_NAMES_ENV, HeldStockSettings  # noqa: F401 — 이름 재노출
+
 __all__ = [
     "HELD_CODES_ENV",
     "HeldStockConfigError",
@@ -124,12 +127,6 @@ __all__ = [
 
 _JSON_CT = "application/json;charset=UTF-8"
 
-#: 하드 차단 코드의 환경변수. 쉼표(또는 공백) 구분 6자리 코드. **레포에 값을 두지 않는다** —
-#: 운영 호스트의 ``~/.config/scalp-it/held.env`` 에만 있다(``pair_detect_daily.sh`` 가 읽는다).
-HELD_CODES_ENV = "SCALP_HELD_STOCK_CODES"
-#: 선택. ``코드:이름`` 쉼표 구분 — 로그 표시용일 뿐 차단과 무관하다.
-HELD_NAMES_ENV = "SCALP_HELD_STOCK_NAMES"
-
 
 class HeldStockConfigError(KiwoomError):
     """보유 종목 차단 목록(``SCALP_HELD_STOCK_CODES``)이 없거나 잘못됐다 — fail-closed."""
@@ -140,8 +137,7 @@ def held_stock_codes(environ: Mapping[str, str] | None = None) -> frozenset[str]
 
     빈 차단 목록으로 실주문 경로가 도는 것을 막는 fail-closed 문이다. 호출 때마다 읽는다.
     """
-    env = os.environ if environ is None else environ
-    raw = (env.get(HELD_CODES_ENV) or "").strip()
+    raw = HeldStockSettings.from_env(environ).codes_raw.strip()
     if not raw:
         raise HeldStockConfigError(
             f"{HELD_CODES_ENV} 가 비어 있다 — 보유 종목 차단 목록 없이는 주문 클라이언트를 만들지 않는다"
@@ -172,7 +168,7 @@ class _HeldNames(Mapping[str, str]):
     @staticmethod
     def _load() -> dict[str, str]:
         out: dict[str, str] = {}
-        for item in (os.environ.get(HELD_NAMES_ENV) or "").split(","):
+        for item in HeldStockSettings.from_env().names_raw.split(","):
             code, _, name = item.partition(":")
             code = normalize_code(code)
             if code and name.strip():

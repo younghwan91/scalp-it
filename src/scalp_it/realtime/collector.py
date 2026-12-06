@@ -38,10 +38,29 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..settings import CollectorSettings, DatabaseSettings
+from .schemas import QuoteEventRow, QuoteRow, TickRow, ViRow
+
 WS_URL = "wss://api.kiwoom.com:10000/api/dostk/websocket"
 WS_URL_MOCK = "wss://mockapi.kiwoom.com:10000/api/dostk/websocket"
 
 REG_LIMIT = 100  # 커넥션당 등록(종목×type) 한도 실측치
+
+# ---- 수집 루프 상수 (값은 옮기기 전 리터럴 그대로. 설계: docs/design/typed-config-and-schemas.md)
+#: flush 주기 기본값(초). 생성자 ``flush_interval`` 기본값이다.
+DEFAULT_FLUSH_INTERVAL_S = 1.5
+#: flush 주기 하한(초) — 더 짧게 주면 이 값으로 올린다.
+_MIN_FLUSH_INTERVAL_S = 0.2
+#: 재연결 백오프 상한 기본값(초). 시세 피드에서 백오프 1초는 결측 1초다(test_collector_reconnect).
+DEFAULT_MAX_BACKOFF_S = 5.0
+#: 재연결 백오프 시작값(초). 실패마다 2배, 붙으면 이 값으로 되돌린다.
+_INITIAL_BACKOFF_S = 1.0
+#: WS 핸드셰이크 타임아웃(초) — websockets 기본 10초를 그대로 쓰지 않는다(2026-10-02).
+WS_OPEN_TIMEOUT_S = 5.0
+#: LOGIN·REG 응답을 기다리는 시한(초). 사이에 온 PING 은 되돌려주며 계속 기다린다.
+HANDSHAKE_REPLY_TIMEOUT_S = 10.0
+#: 제어 프레임(SYSTEM 등) 로그 한 줄의 최대 길이.
+_CONTROL_LOG_MAXLEN = 300
 
 # --------------------------------------------------------------- FID 매핑(표준값)
 
@@ -176,7 +195,7 @@ class SeqAssigner:
 
 def parse_tick_values(
     code: str, values: dict, trade_date: date, seq_assigner: SeqAssigner
-) -> dict | None:
+) -> TickRow | None:
     """0B ``values`` 한 건을 ``ticks`` 행으로. 체결시각을 못 읽으면 None."""
     ts = _parse_hhmmss(values.get(FID_TRADE_TIME), trade_date)
     if ts is None:
@@ -197,7 +216,7 @@ def parse_tick_values(
     }
 
 
-def parse_quote_values(code: str, values: dict, trade_date: date) -> dict | None:
+def parse_quote_values(code: str, values: dict, trade_date: date) -> QuoteRow | None:
     """0D ``values`` 한 건을 ``quotes`` 행으로. 호가시각을 못 읽으면 None."""
     ts = _parse_hhmmss(values.get(FID_QUOTE_TIME), trade_date)
     if ts is None:
@@ -258,7 +277,7 @@ def _first_int(*values: Any) -> int | None:
 
 def parse_vi_values(
     code: str, values: dict, trade_date: date, received_at: datetime | None = None
-) -> dict | None:
+) -> ViRow | None:
     """1h ``values`` 한 건을 ``vi_events`` 행으로.
 
     발동시각(FID 1223)을 못 읽으면 ``received_at`` (수신 시각)으로 대체한다. 둘 다
@@ -293,7 +312,7 @@ def parse_real_message(
     seq_assigner: SeqAssigner,
     received_at: datetime | None = None,
     quote_seq: SeqAssigner | None = None,
-) -> tuple[list[dict], list[dict], list[dict]]:
+) -> tuple[list[TickRow], list[QuoteRow], list[ViRow]]:
     """REAL 프레임(문자열 또는 dict)을 ``(ticks, quotes, vi_events)`` 로 파싱한다.
 
     REAL 이 아니거나 data 가 없으면 빈 세 리스트. 알 수 없는 type 은 무시한다.
@@ -306,9 +325,9 @@ def parse_real_message(
     msg = json.loads(message) if isinstance(message, (str, bytes)) else message
     if not isinstance(msg, dict) or msg.get("trnm") != "REAL":
         return [], [], []
-    ticks: list[dict] = []
-    quotes: list[dict] = []
-    vis: list[dict] = []
+    ticks: list[TickRow] = []
+    quotes: list[QuoteRow] = []
+    vis: list[ViRow] = []
     for item in msg.get("data") or []:
         if not isinstance(item, dict):
             continue
@@ -457,12 +476,12 @@ class KiwoomRealtimeCollector:
         types: Sequence[str] = (TYPE_TRADE, TYPE_QUOTE),
         url: str = WS_URL,
         per_conn: int | None = None,
-        flush_interval: float = 1.5,
+        flush_interval: float = DEFAULT_FLUSH_INTERVAL_S,
         store: bool = True,
         trade_date: date | None = None,
         on_frame: Callable[[dict], None] | None = None,
         reg_limit: int = REG_LIMIT,
-        max_backoff: float = 5.0,
+        max_backoff: float = DEFAULT_MAX_BACKOFF_S,
         log: Callable[[str], None] | None = None,
         spool_dir: str | Path | None = None,
         quote_events: bool | None = None,
@@ -473,7 +492,7 @@ class KiwoomRealtimeCollector:
         self._conn = conn
         self._dsn = dsn  # DB 순단 시 재연결용
         self._store = store
-        self._flush_interval = max(0.2, float(flush_interval))
+        self._flush_interval = max(_MIN_FLUSH_INTERVAL_S, float(flush_interval))
         self._trade_date = trade_date or date.today()  # noqa: DTZ011 — KST naive, 프로젝트 표준
         self._on_frame = on_frame
         self._max_backoff = max_backoff
@@ -492,14 +511,14 @@ class KiwoomRealtimeCollector:
         # 실패가 틱·호가 경로에 번지지 않게 격리한다(_flush_quote_events). 끄려면
         # SCALP_QUOTE_EVENTS=0 — 코드 되돌림 없이 다음 런처부터.
         if quote_events is None:
-            quote_events = os.environ.get("SCALP_QUOTE_EVENTS", "1").strip() != "0"
+            quote_events = CollectorSettings.from_env().quote_events
         self._quote_events_on = bool(quote_events)
         self._qseq = SeqAssigner()
-        self._qevent_buf: list[dict] = []
+        self._qevent_buf: list[QuoteEventRow] = []
         self._qevent_failures = 0
-        self._tick_buf: list[dict] = []
-        self._quote_buf: list[dict] = []
-        self._vi_buf: list[dict] = []
+        self._tick_buf: list[TickRow] = []
+        self._quote_buf: list[QuoteRow] = []
+        self._vi_buf: list[ViRow] = []
         self._stop = asyncio.Event()
 
         # DB 순단이 "프로세스 생존 중"이면 위 버퍼 재시도로 충분하지만, 그동안
@@ -583,11 +602,11 @@ class KiwoomRealtimeCollector:
         # open_timeout: 기본 10초를 그대로 쓰면 죽은 엔드포인트에 매번 10초를 버린다.
         #   2026-10-02 에 핸드셰이크 타임아웃 27회 + 백오프 30초가 겹쳐 2~7분 공백이 85개 생겼다.
         return await websockets.connect(self._url, ping_interval=None, max_size=None,
-                                        open_timeout=5.0)
+                                        open_timeout=WS_OPEN_TIMEOUT_S)
 
     async def _connection_loop(self, idx: int, codes: list[str]) -> None:
         grp_no = str(idx + 1)
-        backoff = 1.0
+        backoff = _INITIAL_BACKOFF_S
         while not self._stop.is_set():
             try:
                 ws = await self._connect()
@@ -599,7 +618,7 @@ class KiwoomRealtimeCollector:
             try:
                 async with ws:
                     await self._login_and_reg(ws, grp_no, codes)
-                    backoff = 1.0  # 성공적으로 붙었으면 백오프 리셋
+                    backoff = _INITIAL_BACKOFF_S  # 성공적으로 붙었으면 백오프 리셋
                     # 장중 추가(만쥬 §6)를 보내려면 살아 있는 소켓이 필요하다.
                     self._live_ws[grp_no] = (ws, codes)
                     await self._listen(ws)
@@ -715,7 +734,7 @@ class KiwoomRealtimeCollector:
         return drop
 
     @staticmethod
-    async def _recv_reply(ws, *, timeout: float = 10.0) -> dict:
+    async def _recv_reply(ws, *, timeout: float = HANDSHAKE_REPLY_TIMEOUT_S) -> dict:
         """``return_code`` 가 실린 응답이 올 때까지 받는다. **중간에 오는 PING 은 되돌려준다.**
 
         2026-10-02 로그에 `REG 실패: {'trnm': 'PING'}` 이 찍혔다 — 핸드셰이크 응답을 recv() 한 번으로
@@ -810,7 +829,8 @@ class KiwoomRealtimeCollector:
             return
         trnm = msg.get("trnm")
         if trnm == "SYSTEM":
-            self._log(f"[SYSTEM] {json.dumps(msg, ensure_ascii=False, default=str)[:300]}")
+            text = json.dumps(msg, ensure_ascii=False, default=str)
+            self._log(f"[SYSTEM] {text[:_CONTROL_LOG_MAXLEN]}")
             return
         rc = str(msg.get("return_code", "0")).strip()
         if rc in ("0", ""):
@@ -853,7 +873,7 @@ class KiwoomRealtimeCollector:
         OOM 으로 10초 재시작되자 15:20 종료까지 죽은 커넥션에 2,682번 insert 하다 실패했고,
         틱·호가는 스풀에만, quote_events 는 메모리 상한에서 잘려 유실됐다.
         """
-        target = self._dsn or os.environ.get("KR_QUANT_DB")
+        target = DatabaseSettings.from_env().resolve(self._dsn)
         if not target:
             if self._log:
                 self._log("DB 재연결 불가: dsn·KR_QUANT_DB 둘 다 없다")

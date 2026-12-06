@@ -9,11 +9,12 @@ API 키는 환경변수로만 받는다. 어떤 경로로도 로그·repr 에 �
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
+
+from ..settings import LLM_PROVIDER_KEY_ENVS, LLMSettings
 
 # 착수 시점에 실제로 서빙되는 ID 인지 확인한다 (Task 7 Step 1).
 # 기본은 최저가 등급이다 — 기사당 작업이 "제목+리드 읽고 스키마 채우기"라
@@ -26,11 +27,8 @@ DEFAULT_MODELS: dict[str, str] = {
     # 조용히 비싼 모델을 부르는 사고를 막는다. SWING_LLM_MODEL 로 명시하라.
 }
 
-_ENV_KEY_NAMES = {
-    "gemini": "GEMINI_API_KEY",
-    "openai": "OPENAI_API_KEY",
-    "anthropic": "ANTHROPIC_API_KEY",
-}
+#: provider 별 키 환경변수 — 정본은 ``settings.LLM_PROVIDER_KEY_ENVS``.
+_ENV_KEY_NAMES: dict[str, str] = dict(LLM_PROVIDER_KEY_ENVS)
 
 _DEFAULT_FAKE_JSON = (
     '{"material_type":"기타","persistence":"one_off","specificity":0,'
@@ -217,25 +215,26 @@ class HttpProvider:
 
 def provider_from_env(env: Mapping[str, str] | None = None) -> LLMProvider:
     """환경변수로 provider 를 조립한다. 키는 여기서만 읽는다."""
-    source: Mapping[str, str] = env if env is not None else os.environ
-    name = source.get("SWING_LLM_PROVIDER", "gemini").strip().lower()
+    settings = LLMSettings.from_env(env)
+    name = settings.provider
 
     if name == "fake":
-        return FakeProvider(model=source.get("SWING_LLM_MODEL", "fake-1"))
+        # 키가 **없을 때만** fake-1 — 빈 값은 빈 모델명 그대로(옛 ``get(..., "fake-1")``).
+        return FakeProvider(model=settings.model if settings.model is not None else "fake-1")
     if name not in _SPECS:
         raise ValueError(
             f"모르는 SWING_LLM_PROVIDER: {name!r}. "
             f"가능한 값: fake, {', '.join(sorted(_SPECS))}"
         )
 
-    model = source.get("SWING_LLM_MODEL") or DEFAULT_MODELS.get(name)
+    model = settings.model or DEFAULT_MODELS.get(name)
     if not model:
         raise ValueError(f"{name} 는 기본 모델이 없다. SWING_LLM_MODEL 을 설정하라.")
 
     key_name = _ENV_KEY_NAMES[name]
-    api_key = source.get("SWING_LLM_API_KEY") or source.get(key_name)
+    api_key = settings.key_for(key_name)
     if not api_key:
         raise ValueError(f"API 키가 없다. SWING_LLM_API_KEY 또는 {key_name} 를 설정하라.")
 
-    timeout = float(source.get("SWING_LLM_TIMEOUT", "60"))
+    timeout = settings.timeout
     return HttpProvider(name, model, api_key, timeout=timeout)

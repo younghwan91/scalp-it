@@ -20,6 +20,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from scalp_it.intraday.store import _bind_ts, _placeholder, connect, is_postgres, pg_write, ts_key
+from scalp_it.realtime.schemas import QuoteEventRow, QuoteRow, TickRow, ViRow
 
 __all__ = [
     "QUOTE_COLUMNS",
@@ -276,7 +277,7 @@ def _raw_text(value: Any) -> str | None:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def insert_ticks(conn: Any, rows: Iterable[dict]) -> int:
+def insert_ticks(conn: Any, rows: Iterable[TickRow]) -> int:
     """체결(0B) 행을 배치 insert 한다. ``(code, ts, seq)`` 중복은 건너뛴다.
 
     틱은 갱신 대상이 아니라 한 번 들어오면 불변이므로 ON CONFLICT DO NOTHING 이다.
@@ -315,7 +316,7 @@ def insert_ticks(conn: Any, rows: Iterable[dict]) -> int:
     return len(payload)
 
 
-def insert_quotes(conn: Any, rows: Iterable[dict]) -> int:
+def insert_quotes(conn: Any, rows: Iterable[QuoteRow]) -> int:
     """호가(0D) 행을 배치 insert 한다. ``(code, ts)`` 중복은 최신 값으로 덮는다.
 
     같은 초에 호가가 여러 번 갱신되면 마지막 스냅샷만 남긴다(1초 다운샘플).
@@ -358,7 +359,7 @@ def _bind_recv_ts(conn: Any, value: Any) -> Any:
     return value.isoformat(sep=" ", timespec="microseconds")
 
 
-def insert_quote_events(conn: Any, rows: Iterable[dict]) -> int:
+def insert_quote_events(conn: Any, rows: Iterable[QuoteEventRow]) -> int:
     """0D 수신 전부를 insert 한다. ``(code, ts, qseq)`` 중복은 건너뛴다(불변 이벤트)."""
     payload: list[Sequence[Any]] = []
     for row in rows:
@@ -389,7 +390,7 @@ def insert_quote_events(conn: Any, rows: Iterable[dict]) -> int:
     return len(payload)
 
 
-def insert_vi_events(conn: Any, rows: Iterable[dict]) -> int:
+def insert_vi_events(conn: Any, rows: Iterable[ViRow]) -> int:
     """VI 발동·해제(1h) 행을 배치 insert 한다. ``(code, ts, vi_type)`` 중복은 덮는다.
 
     같은 종목·같은 시각·같은 발동구분이 재연결로 다시 오면 최신 값으로 갱신한다

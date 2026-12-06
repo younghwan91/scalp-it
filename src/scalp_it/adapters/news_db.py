@@ -14,22 +14,23 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from pathlib import Path
 
 import pandas as pd
 
+from ..settings import DEFAULT_NEWS_DB_PATH, NewsSettings
+
 NEWS_COLUMNS: list[str] = [
     "article_id", "date", "code", "press", "title", "body200", "keywords",
 ]
 
-_DEFAULT_PATH = "data/news.db"
+_DEFAULT_PATH = DEFAULT_NEWS_DB_PATH
 
 
 def connect_news(path: str | None = None) -> sqlite3.Connection:
     """뉴스 DB 를 연다. 생략 시 ``SWING_NEWS_DB``, 그것도 없으면 ``data/news.db``."""
-    target = path or os.environ.get("SWING_NEWS_DB") or _DEFAULT_PATH
+    target = path or NewsSettings.from_env().news_db_path  # SWING_NEWS_DB, 없으면 _DEFAULT_PATH
     if not Path(target).exists():
         raise FileNotFoundError(
             f"뉴스 DB 가 없다: {target}. 계획 2(뉴스 인제스트)를 먼저 돌려야 한다."
