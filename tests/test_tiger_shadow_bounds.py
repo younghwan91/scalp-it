@@ -94,14 +94,14 @@ class _OldShadow(TigerShadow):
         i = bisect_right(st.st_secs, s - 30)
         ago = st.st_vals[i - 1] if i else float("nan")
         dstr30 = st.strength - ago
-        if dstr30 == dstr30:
+        if dstr30 == dstr30:  # noqa: PLR0124 — 예전 본문 그대로
             self._dstr_rows.append(dstr30)
         if st.pending is not None or st.open is not None or s < st.free:
             return
         buy3 = sum(b for _, b, _ in st.flow)
         sell3 = sum(x for _, _, x in st.flow)
         same = max(Counter(v for _, v in st.buys).values(), default=0)
-        if dstr30 == dstr30 and dstr30 >= self._threshold(s) and same >= TS.SAME_SIZE_MIN and buy3 > sell3:
+        if dstr30 == dstr30 and dstr30 >= self._threshold(s) and same >= TS.SAME_SIZE_MIN and buy3 > sell3:  # noqa: PLR0124
             st.pending = {"j": s + 1, "cum": 0.0, "P": None}
             self._emit(event="signal", code=code, sec=s, dstr30=dstr30, same_size=same)
 
@@ -118,7 +118,7 @@ class _NewRecording(TigerShadow):
         super()._add_dstr(v)
 
 
-T_OPEN = datetime(2026, 9, 16, 9, 0, 0)
+T_OPEN = datetime(2026, 9, 16, 9, 0, 0)  # noqa: DTZ001 — 그림자는 벽시계 시:분:초만 본다
 # (코드, 초당 활동 확률) — 촘촘한 종목과 30초 넘게 비는 성긴 종목을 섞는다.
 CODES = [("A00001", 0.9), ("A00002", 0.6), ("A00003", 0.3), ("A00004", 0.03)]
 
@@ -138,13 +138,13 @@ def _day_events(seed: int, last_sec: int = 22_800):
             stg[code] += rng.uniform(4, 9) if r < 0.01 else (-rng.uniform(1, 3) if r < 0.02 else rng.gauss(0, 0.3))
             bid, ask = px[code] - 10, px[code]
             if rng.random() < 0.5:
-                yield ("q", code, ts, dict(bid1=bid, ask1=ask, bidqty1=rng.choice((0, 3, 5, 50, 500))))
+                yield ("q", code, ts, {"bid1": bid, "ask1": ask, "bidqty1": rng.choice((0, 3, 5, 50, 500))})
             for _ in range(rng.randint(1, 4)):
                 side = rng.choice((1, 1, -1, None))
                 trade_px = bid if side == -1 else ask
-                yield ("t", code, ts, dict(price=trade_px, volume=rng.choice((7, 7, 7, 1, 2, 5, 10, 13)), side=side,
-                                           strength=None if rng.random() < 0.05 else round(stg[code], 2),
-                                           best_bid=bid, best_ask=ask))
+                strength = None if rng.random() < 0.05 else round(stg[code], 2)
+                yield ("t", code, ts, {"price": trade_px, "volume": rng.choice((7, 7, 7, 1, 2, 5, 10, 13)),
+                                       "side": side, "strength": strength, "best_bid": bid, "best_ask": ask})
 
 
 def _feed(shadow, ev):

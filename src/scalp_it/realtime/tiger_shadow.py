@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import math
 from bisect import bisect_right
 from collections import Counter, deque
 from collections.abc import Callable
@@ -223,14 +224,14 @@ class TigerShadow:
         i = bisect_right(st.st_secs, s - 30)
         ago = st.st_vals[i - 1] if i else float("nan")
         dstr30 = st.strength - ago
-        if dstr30 == dstr30:
+        if not math.isnan(dstr30):
             self._add_dstr(dstr30)
         if st.pending is not None or st.open is not None or s < st.free:
             return
         buy3 = sum(b for _, b, _ in st.flow)
         sell3 = sum(x for _, _, x in st.flow)
         same = max(Counter(v for _, v in st.buys).values(), default=0)
-        if dstr30 == dstr30 and dstr30 >= self._threshold(s) and same >= SAME_SIZE_MIN and buy3 > sell3:
+        if not math.isnan(dstr30) and dstr30 >= self._threshold(s) and same >= SAME_SIZE_MIN and buy3 > sell3:
             st.pending = {"j": s + 1, "cum": 0.0, "P": None}
             self._emit(event="signal", code=code, sec=s, dstr30=dstr30, same_size=same)
 
