@@ -284,7 +284,8 @@ def build_universe_inputs(args: argparse.Namespace) -> dict[str, Any]:
         # 크론) 최신 날짜와 대조한다 — 어긋나면 정문이 경고를 찍고, 기준가는 아래 session=today 로
         # 실제 직전 거래일 분봉 종가에서 구한다(지표는 일봉이 있는 날까지).
         try:
-            from .regular_session import _day, previous_session as regular_previous_session
+            from .regular_session import _day
+            from .regular_session import previous_session as regular_previous_session
 
             actual = regular_previous_session(conn, today)
             if actual is not None and _day(actual) != _day(prev):
@@ -1786,7 +1787,6 @@ def _build_rl_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any, s
         import json
 
         import numpy as np
-
         from krx_quant_core.backtest import lob
 
         from .realtime.rl_shadow import PolicyWeights, RLShadow
@@ -1804,7 +1804,7 @@ def _build_rl_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any, s
             # core 증분 커널(v2)이 아직 없으면 백테스트 함수를 창으로 다시 돌린다 — 값은 정의상 같고, 대신 무겁다.
             from .realtime.window_kernel import WindowKernelStream
 
-            def stream_cls(code: str = "", _day=trade_date.isoformat()):
+            def stream_cls(code: str = "", _day=trade_date.isoformat()):  # noqa: B008
                 return _WindowAdapter(WindowKernelStream(code or "?", day=_day))
         else:
             v2 = getattr(lob, "SecondFeatureStreamV2", None)
