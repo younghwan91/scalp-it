@@ -83,7 +83,9 @@ class DiscordSink:
             headers={"Content-Type": "application/json"},
         )
         try:
-            urllib.request.urlopen(req, timeout=self.timeout)
+            # 응답을 닫아야 소켓이 GC 를 기다리며 쌓이지 않는다(A-07).
+            with urllib.request.urlopen(req, timeout=self.timeout):
+                pass
         except (urllib.error.URLError, OSError) as exc:
             # 알림 채널 실패가 감지 루프를 죽이면 안 된다 — 경고만.
             print(f"[알림] Discord 웹훅 실패: {exc}", file=sys.stderr, flush=True)
@@ -98,7 +100,8 @@ class DiscordSink:
             headers={"Content-Type": "application/json"},
         )
         try:
-            urllib.request.urlopen(req, timeout=self.timeout)
+            with urllib.request.urlopen(req, timeout=self.timeout):
+                pass
         except (urllib.error.URLError, OSError) as exc:
             print(f"[알림] Discord 웹훅 실패: {exc}", file=sys.stderr, flush=True)
 
