@@ -460,6 +460,26 @@ def plan_additions(
     return ok, rejected
 
 
+class _LoopLock:
+    """지금 도는 이벤트 루프에 묶인 ``asyncio.Lock`` — 루프 안에서 처음 쓸 때 만든다.
+
+    수집기는 루프 밖(``run_live``)에서 만들어지고 ``asyncio.run`` 안에서 쓰인다. 락이
+    한 번 경합하면 그 루프에 묶이므로, 루프가 바뀌면(테스트의 ``asyncio.run`` 반복 등)
+    새로 만든다. 한 스레드에서 두 루프가 동시에 돌 수는 없어 교체가 보유 중인 락을 깨지 않는다.
+    """
+
+    def __init__(self) -> None:
+        self._lock: asyncio.Lock | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def get(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._loop is not loop:
+            self._lock = asyncio.Lock()
+            self._loop = loop
+        return self._lock
+
+
 # --------------------------------------------------------------- 데몬
 
 
@@ -550,6 +570,10 @@ class KiwoomRealtimeCollector:
         # 응답인지 확실히 짝지을 수 없으므로 have·added_codes 는 되돌리지 않는다 — 로그와 이 카운터로만 드러낸다.
         self.reg_rejections = 0
         self._last_add: dict[str, list[str]] = {}   # grp_no → 직전 장중 REG 배치(거절 로그의 단서)
+        # 장중 add_codes·remove_codes 직렬화(audit A-11). 대장스캔·수집채움·돌발재료 태스크가 따로
+        # 부르는데, 빈자리 계산과 have 반영 사이에 `await ws.send` 가 있어 둘이 같은 빈자리를 보고
+        # 둘 다 REG 하면 등록 한도를 넘는다. 정원은 App key(이 인스턴스)마다라 락도 인스턴스마다 둔다.
+        self._sub_lock = _LoopLock()
         # PING 응답 태스크 — 참조를 들고 있어야 GC 되지 않고, 실패도 회수된다.
         self._bg_tasks: set[asyncio.Task] = set()
 
@@ -660,7 +684,17 @@ class KiwoomRealtimeCollector:
         return codes_per_connection(self._types, reg_limit=self._reg_limit)
 
     async def add_codes(self, codes: Sequence[str]) -> tuple[list[str], list[str]]:
-        """장중에 종목을 구독에 **추가**한다 → ``(추가된 것, 거절된 것)``.
+        """장중 구독 추가 — 빈자리 계산 → REG 전송 → have 반영을 락 하나로 묶는다(A-11)."""
+        async with self._sub_lock.get():
+            return await self._add_codes_locked(codes)
+
+    async def remove_codes(self, codes: Sequence[str]) -> list[str]:
+        """장중 구독 해제 — add_codes 와 같은 락으로 직렬화한다(A-11)."""
+        async with self._sub_lock.get():
+            return await self._remove_codes_locked(codes)
+
+    async def _add_codes_locked(self, codes: Sequence[str]) -> tuple[list[str], list[str]]:
+        """장중에 종목을 구독에 **추가**한다 → ``(추가된 것, 거절된 것)``. ``_sub_lock`` 안에서만 부른다.
 
         만쥬 §6 — "예상치 못한 돌발 뉴스가 나오면 즉각 관련 종목 매수". 장전에 고른
         유니버스에 그 종목이 없으면 구독조차 없어서 감시를 못 한다.
@@ -708,8 +742,8 @@ class KiwoomRealtimeCollector:
         self._log(f"[conn{grp_no}] 장중 구독 추가 {len(ok)}종목: {', '.join(ok)}")
         return ok, rejected
 
-    async def remove_codes(self, codes: Sequence[str]) -> list[str]:
-        """장중에 종목 구독을 **해제**한다 → 실제로 내린 것.
+    async def _remove_codes_locked(self, codes: Sequence[str]) -> list[str]:
+        """장중에 종목 구독을 **해제**한다 → 실제로 내린 것. ``_sub_lock`` 안에서만 부른다.
 
         등록 한도가 있어 새 대장을 붙이려면 식은 종목을 내려야 한다. 실패해도
         수집을 죽이지 않는다 — 자리를 못 비웠을 뿐이고, 그러면 다음 추가가 거절될
@@ -1122,6 +1156,9 @@ class DualKeyCollector:
     def __init__(self, primary: KiwoomRealtimeCollector, secondary: KiwoomRealtimeCollector) -> None:
         self._a = primary
         self._b = secondary
+        # 겹침 검사(have)와 A→B 넘김 사이에도 await 가 있다 — 두 태스크가 같은 종목을 A·B 양쪽에
+        # 붙이지 않게 래퍼 단위로도 직렬화한다. 정원 한도 자체는 각 수집기의 락이 지킨다(바깥→안 순서 고정).
+        self._sub_lock = _LoopLock()
 
     # ------------------------------------------------------------- 통계(합산)
 
@@ -1178,22 +1215,24 @@ class DualKeyCollector:
 
     async def add_codes(self, codes: Sequence[str]) -> tuple[list[str], list[str]]:
         """이미 구독 중인 건 제외하고, A 먼저 채우고 남으면 B 로 넘긴다."""
-        have = set(self.subscribed_codes)
-        new = [str(c) for c in dict.fromkeys(codes) if str(c) not in have]
-        if not new:
-            return [], []
-        added_a, rejected_a = await self._a.add_codes(new)
-        if not rejected_a:
-            return added_a, []
-        added_b, rejected_b = await self._b.add_codes(rejected_a)
-        return [*added_a, *added_b], rejected_b
+        async with self._sub_lock.get():
+            have = set(self.subscribed_codes)
+            new = [str(c) for c in dict.fromkeys(codes) if str(c) not in have]
+            if not new:
+                return [], []
+            added_a, rejected_a = await self._a.add_codes(new)
+            if not rejected_a:
+                return added_a, []
+            added_b, rejected_b = await self._b.add_codes(rejected_a)
+            return [*added_a, *added_b], rejected_b
 
     async def remove_codes(self, codes: Sequence[str]) -> list[str]:
         """각 종목이 실제로 붙어있는 쪽(A 또는 B)에서 내린다."""
-        removed_a = await self._a.remove_codes(codes)
-        remaining = [c for c in codes if c not in removed_a]
-        removed_b = await self._b.remove_codes(remaining) if remaining else []
-        return [*removed_a, *removed_b]
+        async with self._sub_lock.get():
+            removed_a = await self._a.remove_codes(codes)
+            remaining = [c for c in codes if c not in removed_a]
+            removed_b = await self._b.remove_codes(remaining) if remaining else []
+            return [*removed_a, *removed_b]
 
     # ------------------------------------------------------------- 실행
 
