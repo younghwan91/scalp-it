@@ -509,6 +509,8 @@ class KiwoomRealtimeCollector:
         # 선행 조건). spool_dir 를 주면 flush 실패마다 그 시점 버퍼를 통째로
         # 디스크에 미러링하고, 다음 프로세스가 뜰 때 그걸 읽어 버퍼로 되살린다.
         self._spool_dir = Path(spool_dir) if spool_dir else None
+        # 버퍼마다 "앞에서부터 몇 행이 이미 spool 파일에 있나" — 실패 때 새 꼬리만 append 한다(_write_spool).
+        self._spooled: dict[str, int] = {}
         if self._spool_dir:
             self._load_spool()
 
@@ -817,49 +819,114 @@ class KiwoomRealtimeCollector:
             return None
         return self._spool_dir / self._SPOOL_FILES[buf_attr]
 
-    def _write_spool(self, buf_attr: str, batch: list[dict]) -> None:
-        """그 시점 버퍼 전체를 spool 파일에 통째로 다시 쓴다(추가 아니라 미러).
+    #: ``_spooled`` 값 — 파일 내용을 모른다(append 실패·깨진 줄 복구 뒤). 다음 쓰기에서 통째로 다시 쓴다.
+    _SPOOL_DIRTY: ClassVar[int] = -1
 
-        누적 실패마다 버퍼가 자라므로, append 하면 예전에 쓴 행이 중복으로 쌓인다.
-        전체를 다시 쓰면 파일은 항상 "지금 안 들어간 것 전부"만 담는다.
+    @staticmethod
+    def _spool_text(rows: Sequence[dict]) -> str:
+        return "".join(json.dumps(row, default=str) + "\n" for row in rows)
+
+    def _write_spool(self, buf_attr: str, buf: list[dict]) -> None:
+        """아직 안 들어간 버퍼를 spool 파일에 미러링한다 — **새로 붙은 꼬리만 append** 한다.
+
+        불변식: 파일은 늘 ``buf[:self._spooled[buf_attr]]`` 와 같다("지금 안 들어간 것 전부", 중복 없음).
+        버퍼는 뒤로만 자라고 insert 성공 때만 통째로 비워지며 그때 :meth:`_clear_spool` 이 파일과 카운트를
+        함께 지운다. 시작 때 되살린 행은 이미 파일에 있으므로 :meth:`_load_spool` 이 카운트를 그 길이로 잡는다.
+
+        예전엔 매 flush(1.5초)마다 버퍼 전체를 다시 직렬화해 덮어썼다 — DB 순단 T초 동안 누적 O(T²)
+        작업이 이벤트 루프를 막았고(audit P1), 비원자적 쓰기라 도중에 죽으면 파일이 깨졌다(A-10).
+        파일 상태를 모르면(:data:`_SPOOL_DIRTY`) tmp 에 쓰고 ``os.replace`` 로 통째로 바꾼다.
         """
         path = self._spool_path(buf_attr)
         if path is None:
             return
+        done = self._spooled.get(buf_attr, 0)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            text = "\n".join(json.dumps(row, default=str) for row in batch)
-            path.write_text(text + "\n" if text else "")
+            if done < 0 or done > len(buf):
+                self._rewrite_spool(path, buf)
+            elif done < len(buf):
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(self._spool_text(buf[done:]))
+            self._spooled[buf_attr] = len(buf)
         except OSError as exc:
+            # 일부만 써졌을 수 있다 — 다음 번에 통째로 다시 써서 불변식을 되찾는다.
+            self._spooled[buf_attr] = self._SPOOL_DIRTY
             if self._log:
                 self._log(f"spool 쓰기 실패({buf_attr}): {exc}")
 
+    def _rewrite_spool(self, path: Path, rows: Sequence[dict]) -> None:
+        """파일을 ``rows`` 로 원자적으로 바꾼다(tmp + ``os.replace``). 비면 지운다."""
+        if not rows:
+            path.unlink(missing_ok=True)
+            return
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(self._spool_text(rows), encoding="utf-8")
+        os.replace(tmp, path)
+
     def _clear_spool(self, buf_attr: str) -> None:
         path = self._spool_path(buf_attr)
-        if path is not None and path.exists():
-            path.unlink()
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+            self._spooled[buf_attr] = 0
+        except OSError as exc:
+            # 이미 들어간 행이 파일에 남았다 — 다음 쓰기에서 통째로 다시 써서 중복을 없앤다.
+            self._spooled[buf_attr] = self._SPOOL_DIRTY
+            if self._log:
+                self._log(f"spool 삭제 실패({buf_attr}): {exc}")
 
     def _load_spool(self) -> None:
         """이전 프로세스가 flush 못 하고 남긴 spool 을 버퍼로 되살린다.
 
         아직 지우지 않는다 — 이 프로세스도 flush 전에 죽으면 다음 번이 또
         읽어야 하므로, 실제로 DB 에 들어가고 나서(``_clear_spool``)만 지운다.
+
+        깨진 줄(쓰는 도중 프로세스가 죽어 잘린 꼬리)은 건너뛰고 나머지를 살린다. 예전엔 한 줄 때문에 파일
+        전체를 복구하지 않았고, 그 "보존한" 파일은 첫 flush 에서 덮이거나 지워져 통째로 사라졌다(A-10).
+        깨진 줄이 있거나 끝 개행이 없으면 그 뒤에 append 하면 안 되므로 다음 쓰기에서 통째로 다시 쓴다.
         """
         for buf_attr in self._SPOOL_FILES:
             path = self._spool_path(buf_attr)
             if path is None or not path.exists():
                 continue
             try:
-                lines = [ln for ln in path.read_text().splitlines() if ln.strip()]
-                rows = [json.loads(ln) for ln in lines]
-            except (OSError, json.JSONDecodeError) as exc:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                # 읽지 못한 파일을 다음 쓰기가 덮지 않게 옆으로 치워 둔다(손으로 복구할 몫).
+                aside = path.with_name(f"{path.name}.unreadable-{int(time.time())}")
+                try:
+                    os.replace(path, aside)
+                    moved = f"{aside.name} 로 옮겨 보존"
+                except OSError:
+                    self._spooled[buf_attr] = self._SPOOL_DIRTY
+                    moved = "옮기지도 못함"
                 if self._log:
-                    self._log(f"spool 복구 실패({buf_attr}), 원본 파일 보존: {exc}")
+                    self._log(f"spool 복구 실패({buf_attr}), {moved}: {exc}")
                 continue
-            if rows:
-                getattr(self, buf_attr).extend(rows)
-                if self._log:
-                    self._log(f"spool 복구({buf_attr}): {len(rows)}건 되살림")
+            rows: list[dict] = []
+            bad = 0
+            for ln in text.splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    row = json.loads(ln)
+                except json.JSONDecodeError:
+                    bad += 1
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+                else:
+                    bad += 1
+            buf = getattr(self, buf_attr)
+            buf.extend(rows)
+            clean = bad == 0 and (not text or text.endswith("\n"))
+            self._spooled[buf_attr] = len(buf) if clean else self._SPOOL_DIRTY
+            if self._log and bad:
+                self._log(f"[경고] spool 복구({buf_attr}): 깨진 줄 {bad}개 건너뜀")
+            if self._log and rows:
+                self._log(f"spool 복구({buf_attr}): {len(rows)}건 되살림")
 
     def _flush(self) -> None:
         if not self._store:
@@ -886,7 +953,7 @@ class KiwoomRealtimeCollector:
                 # (실전 통합 테스트 2026-09-11 에서 발견 — 단위 테스트는 전부
                 # `self._conn` 에 죽은 커넥션 객체를 넣어 검증해서 이 None
                 # 경로를 못 잡았다). insert 실패와 동일하게 스풀에 미러링한다.
-                self._write_spool(buf_attr, list(buf))
+                self._write_spool(buf_attr, buf)
                 return False
             batch = list(buf)
             try:

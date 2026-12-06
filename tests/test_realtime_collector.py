@@ -446,6 +446,131 @@ def test_collector_replays_pending_spool_on_construction(conn, tmp_path):
     assert not (spool_dir / "ticks.jsonl").exists()
 
 
+# ----- 스풀 append-only · 잘린 꼬리 (audit P1·A-10) ------------------------------
+# 예전엔 매 flush 마다 버퍼 전체를 다시 썼다(O(T²), 비원자적). 이제는 새 꼬리만 append 하고,
+# 파일은 늘 "아직 안 들어간 행 전부, 중복 없이"를 담는다.
+
+
+class _DeadConnForSpool:
+    def cursor(self):
+        raise RuntimeError("server closed the connection unexpectedly")
+
+
+def _spool_tick(sec: int) -> dict:
+    from scalp_it.realtime.collector import SeqAssigner, parse_real_message
+
+    values = {**_tick_values(), "20": f"0900{sec:02d}"}
+    msg = {"trnm": "REAL", "data": [{"type": "0B", "item": "005930", "values": values}]}
+    ticks, _q, _v = parse_real_message(
+        msg, TDAY, SeqAssigner(), received_at=datetime(2026, 8, 24, 9, 0, sec))
+    return ticks[0]
+
+
+def _spool_lines(path):
+    return [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+
+
+def _spool_collector(spool_dir, conn=None, logs=None):
+    return KiwoomRealtimeCollector(
+        "tok", ["005930"], conn=conn, store=True, trade_date=TDAY,
+        log=(logs.append if logs is not None else (lambda m: None)), spool_dir=spool_dir,
+    )
+
+
+def test_spool_repeated_failures_do_not_duplicate_lines(tmp_path):
+    spool_dir = tmp_path / "spool"
+    c = _spool_collector(spool_dir, conn=_DeadConnForSpool())
+    c._dsn = None
+    c._tick_buf.append(_spool_tick(1))
+    c._flush()
+    c._flush()                       # 새 행 없이 또 실패 — 아무것도 덧붙이면 안 된다
+    c._tick_buf.append(_spool_tick(2))
+    c._flush()
+    c._flush()
+    rows = _spool_lines(spool_dir / "ticks.jsonl")
+    assert [r["ts"] for r in rows] == [str(r["ts"]) for r in c._tick_buf]
+    assert len(rows) == 2
+
+
+def test_spool_cleared_after_success_then_appends_only_new_rows(conn, tmp_path, monkeypatch):
+    """--dsn 없이 KR_QUANT_DB 로 재연결하는 경로 — 성공하면 파일·카운트가 비고, 다음 실패는 새 행만 쓴다."""
+    spool_dir = tmp_path / "spool"
+    monkeypatch.setenv("KR_QUANT_DB", str(tmp_path / "rt.db"))   # conn 픽스처와 같은 파일
+    c = _spool_collector(spool_dir, conn=_DeadConnForSpool())
+    c._tick_buf.extend([_spool_tick(1), _spool_tick(2)])
+    c._flush()                       # 실패 → 스풀 2행, env DSN 으로 재연결
+    assert len(_spool_lines(spool_dir / "ticks.jsonl")) == 2
+    c._flush()                       # 재연결된 커넥션으로 성공
+    assert c.ticks_stored == 2
+    assert not (spool_dir / "ticks.jsonl").exists()
+    assert c._spooled["_tick_buf"] == 0
+
+    c._conn = _DeadConnForSpool()
+    monkeypatch.delenv("KR_QUANT_DB")
+    c._tick_buf.append(_spool_tick(3))
+    c._flush()
+    rows = _spool_lines(spool_dir / "ticks.jsonl")
+    assert len(rows) == 1 and rows[0]["ts"] == str(_spool_tick(3)["ts"])
+
+
+def test_spool_restart_restores_without_duplicating(conn, tmp_path):
+    """되살린 행은 버퍼에도 파일에도 있다 — 재시작 뒤 실패가 그것을 다시 붙이면 안 된다."""
+    spool_dir = tmp_path / "spool"
+    first = _spool_collector(spool_dir, conn=_DeadConnForSpool())
+    first._dsn = None
+    first._tick_buf.extend([_spool_tick(1), _spool_tick(2)])
+    first._flush()                   # 여기서 프로세스가 죽었다고 치자
+
+    second = _spool_collector(spool_dir, conn=_DeadConnForSpool())
+    second._dsn = None
+    assert len(second._tick_buf) == 2
+    second._tick_buf.append(_spool_tick(3))
+    second._flush()
+    second._flush()
+    assert len(_spool_lines(spool_dir / "ticks.jsonl")) == 3
+
+    second._conn = conn
+    second._flush()
+    assert count_ticks(conn) == 3
+    assert second.ticks_stored == 3
+    assert not (spool_dir / "ticks.jsonl").exists()
+
+
+def test_spool_truncated_tail_is_skipped_and_rest_restored(conn, tmp_path):
+    """쓰는 도중 죽어 마지막 줄이 잘려도 나머지는 살린다. 그 뒤 쓰기는 깨진 줄 뒤에 붙이지 않는다."""
+    spool_dir = tmp_path / "spool"
+    spool_dir.mkdir()
+    good = [json.dumps(_spool_tick(1), default=str), json.dumps(_spool_tick(2), default=str)]
+    (spool_dir / "ticks.jsonl").write_text("\n".join(good) + '\n{"code": "0059')
+
+    logs: list[str] = []
+    c = _spool_collector(spool_dir, conn=_DeadConnForSpool(), logs=logs)
+    c._dsn = None
+    assert len(c._tick_buf) == 2
+    assert any("깨진 줄 1개" in m for m in logs)
+
+    c._tick_buf.append(_spool_tick(3))
+    c._flush()
+    rows = _spool_lines(spool_dir / "ticks.jsonl")   # 모든 줄이 JSON 으로 읽혀야 한다
+    assert len(rows) == 3
+    assert not (spool_dir / "ticks.jsonl.tmp").exists()
+
+    c._conn = conn
+    c._flush()
+    assert count_ticks(conn) == 3
+    assert not (spool_dir / "ticks.jsonl").exists()
+
+
+def test_spool_write_is_not_a_full_rewrite_per_flush():
+    """정적 가드 — 매 flush 전체 재기록(write_text 미러)으로 되돌아가지 않게."""
+    import inspect
+
+    src = inspect.getsource(KiwoomRealtimeCollector._write_spool)
+    assert 'open("a"' in src
+    rew = inspect.getsource(KiwoomRealtimeCollector._rewrite_spool)
+    assert "os.replace" in rew
+
+
 # ----- 만쥬 §6 장중 돌발 재료 — 구독 종목 추가 --------------------------------
 
 def test_build_reg_message_supports_incremental_add():
