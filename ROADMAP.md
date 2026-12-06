@@ -27,8 +27,15 @@
 | (새 발견) 불타기 체결 판정 | 완료 | #22 | 라이브 불타기 추가매수 체결 판정 수정. 대신 정책 결정이 하나 남았다 → §5.1 |
 | 정적 테스트 묶음 | 완료 | #13 | |
 
-남은 항목: A-04(나머지), A-07(나머지), A-08, A-09(나머지), A-11, A-13, A-16~A-21, P4~P16 중 P10 포함 미처리분, P18,
+남은 항목: A-04(나머지), A-07(나머지), A-08, A-09(나머지), A-11, A-13, A-16~A-21, P4~P16(P10 포함), P18,
 D1~D9, C-02, C-04, C-05, 불타기 정책 결정. 재검증 결과 **빠진 항목은 없다** — 모두 현재 main에 그대로 남아 있다(위치는 §2).
+
+이슈로 옮긴 것(우선순위 순, 최대 10건): high — [#25](https://github.com/younghwan91/scalp-it/issues/25) P10,
+[#26](https://github.com/younghwan91/scalp-it/issues/26) A-07, [#27](https://github.com/younghwan91/scalp-it/issues/27) 불타기 결정 ·
+medium — [#28](https://github.com/younghwan91/scalp-it/issues/28) A-04, [#29](https://github.com/younghwan91/scalp-it/issues/29) P4·P5,
+[#30](https://github.com/younghwan91/scalp-it/issues/30) A-08, [#31](https://github.com/younghwan91/scalp-it/issues/31) A-09,
+[#32](https://github.com/younghwan91/scalp-it/issues/32) A-13, [#33](https://github.com/younghwan91/scalp-it/issues/33) A-11,
+[#34](https://github.com/younghwan91/scalp-it/issues/34) C-02. 나머지는 이 문서의 표로만 추적한다.
 
 ## 2. 남은 Medium·Low 항목 (주제별)
 
@@ -39,8 +46,8 @@ main 머지분은 다음 평일 07:50에 라이브가 된다는 점을 잊지 �
 
 | ID | 우선 | 현재 위치 | 제안 | 완료 조건 | 이슈 |
 |---|---|---|---|---|---|
-| P10 | P-high | `src/scalp_it/realtime/collector.py:842-845` (`_flush_loop`가 `self._flush()` 동기 호출), insert 경로 `:990-1035` | 버퍼를 루프 스레드에서 스왑한 뒤 복사본을 `asyncio.to_thread`로 insert. 실패 시 되돌림은 루프 스레드에서. `_conn`은 flush 스레드 하나만 쓰게 한다 | DB를 2초 지연시키는 목에서 `_handle_raw`·PING 응답이 막히지 않는다. 순서·중복 없음 테스트, env DSN 재연결 경로 포함(`test_realtime_collector.py`, `test_collector_reconnect.py`) | ISSUE_P10 |
-| A-07 | P-high | 잔고조회 `src/scalp_it/adapters/kiwoom_order.py:369-382`(`_preorder_holdings_guard`) ← `submit :481`, HTTP 클라이언트 `src/scalp_it/adapters/kiwoom.py:261`(`timeout=30.0`), 호출 경로 `cli_pair_detect.py:1566-1600`(on_frame). 웹훅 `src/scalp_it/realtime/alerts.py:87,103`(동기 `urlopen`) | 단기: REST timeout을 `httpx.Timeout(3.0, connect=2.0)`으로. 근본: Discord 전송은 큐+전용 스레드, 잔고조회는 스레드에서 돌리고 결과를 다음 틱에 반영 | 30초 지연 목에서 on_frame 한 번이 3초 안에 돌아온다. 웹훅 실패·지연이 프레임 처리 시간에 0으로 기여한다 | ISSUE_A07 |
+| P10 | P-high | `src/scalp_it/realtime/collector.py:842-845` (`_flush_loop`가 `self._flush()` 동기 호출), insert 경로 `:990-1035` | 버퍼를 루프 스레드에서 스왑한 뒤 복사본을 `asyncio.to_thread`로 insert. 실패 시 되돌림은 루프 스레드에서. `_conn`은 flush 스레드 하나만 쓰게 한다 | DB를 2초 지연시키는 목에서 `_handle_raw`·PING 응답이 막히지 않는다. 순서·중복 없음 테스트, env DSN 재연결 경로 포함(`test_realtime_collector.py`, `test_collector_reconnect.py`) | [#25](https://github.com/younghwan91/scalp-it/issues/25) |
+| A-07 | P-high | 잔고조회 `src/scalp_it/adapters/kiwoom_order.py:369-382`(`_preorder_holdings_guard`) ← `submit :481`, HTTP 클라이언트 `src/scalp_it/adapters/kiwoom.py:261`(`timeout=30.0`), 호출 경로 `cli_pair_detect.py:1566-1600`(on_frame). 웹훅 `src/scalp_it/realtime/alerts.py:87,103`(동기 `urlopen`) | 단기: REST timeout을 `httpx.Timeout(3.0, connect=2.0)`으로. 근본: Discord 전송은 큐+전용 스레드, 잔고조회는 스레드에서 돌리고 결과를 다음 틱에 반영 | 30초 지연 목에서 on_frame 한 번이 3초 안에 돌아온다. 웹훅 실패·지연이 프레임 처리 시간에 0으로 기여한다 | [#26](https://github.com/younghwan91/scalp-it/issues/26) |
 | P11 | P-mid | `src/scalp_it/cli_pair_detect.py:778`(`_scan_sectors`), `:817`·`:1099`(`_breaking_meta`), 정의 `:895-907`(연결을 닫지 않는다), `:548-591` | `await asyncio.to_thread(...)`로 부르고 `_scan_sectors`에 `finally: conn.close()` | 연결 누수 없음(목 connect의 close 호출 횟수), 워처 한 회차가 루프를 막지 않는다 | — |
 | P12 | P-low | `src/scalp_it/universe.py:836`, `:890` | `contextlib.closing(sqlite3.connect(...))` | 같은 함수 호출 후 연결이 닫혀 있다 | — |
 | P16 | P-low | `src/scalp_it/cli_pair_detect.py:1730`, `:1799`, `:1922` | sink 파일 핸들을 한 번 열고 줄 버퍼로 유지, 종료 때 닫기 | 기록 N건에 open 1회 | — |
@@ -49,10 +56,10 @@ main 머지분은 다음 평일 07:50에 라이브가 된다는 점을 잊지 �
 
 | ID | 우선 | 현재 위치 | 제안 | 완료 조건 | 이슈 |
 |---|---|---|---|---|---|
-| A-04(나머지) | P-mid | `src/scalp_it/realtime/collector.py:686-688`(send 성공만으로 `have`·`added_codes` 반영), 거절 처리 `:801-828`(`_handle_control`, 되돌리지 않음) | **먼저 실서버 스모크**로 키움 장중 REG 응답이 어느 배치에 대한 것인지 짝지을 수 있는지 확인(AGENTS.md "브로커 API 가설" 규칙). 짝지을 수 있으면 grp별 대기 future로 응답을 확인하고 거절 시 `have`를 되돌린다 | 스모크 결과(응답 필드·순서)를 문서로 남긴다. 그 근거로 만든 목 테스트에서 거절 배치가 `rejected_codes`에 들어가고 `have`에서 빠진다 | ISSUE_A04 |
-| A-09(나머지) | P-mid | `src/scalp_it/realtime/collector.py:1017-1028`(`_try`의 `except Exception`이 모든 오류를 순단으로 취급) | SQLSTATE 22·23·42 계열(`DataError`·`IntegrityError`·`ProgrammingError`)이면 배치를 반으로 쪼개 범인 행만 격리 파일로 빼고 나머지는 넣는다. 순단은 지금처럼 보존·재연결 | 불량 행 1개가 섞인 배치 목에서 나머지 행이 들어가고 격리 파일에 1행이 남는다. 순단 목은 기존 동작 그대로 | ISSUE_A09 |
-| A-08 | P-mid | `src/scalp_it/cli_pair_detect.py:1570-1600`(try가 프레임 전체) | try를 틱 단위로 좁히고(가드→실행기→감지기 순서 유지) `traceback.print_exc()` | 틱 X에서 detector가 예외를 내도 같은 프레임의 틱 Y가 `guard.on_tick`·`executor.on_tick`에 도달한다(테스트) | ISSUE_A08 |
-| A-11 | P-mid | `src/scalp_it/realtime/collector.py:643-690`(`add_codes`), `:692-`(`remove_codes`). 호출 태스크 3개: `_watch_leader_scan`(`cli_pair_detect.py:717`), `_watch_collect_fill`(`:936`), `_watch_breaking_materials`(`:1044`) | `asyncio.Lock` 하나로 `add_codes`·`remove_codes` 전체를 감싼다 | `ws.send`가 양보하는 목에서 두 태스크가 동시에 추가해도 `have`가 등록 한도를 넘지 않는다 | ISSUE_A11 |
+| A-04(나머지) | P-mid | `src/scalp_it/realtime/collector.py:686-688`(send 성공만으로 `have`·`added_codes` 반영), 거절 처리 `:801-828`(`_handle_control`, 되돌리지 않음) | **먼저 실서버 스모크**로 키움 장중 REG 응답이 어느 배치에 대한 것인지 짝지을 수 있는지 확인(AGENTS.md "브로커 API 가설" 규칙). 짝지을 수 있으면 grp별 대기 future로 응답을 확인하고 거절 시 `have`를 되돌린다 | 스모크 결과(응답 필드·순서)를 문서로 남긴다. 그 근거로 만든 목 테스트에서 거절 배치가 `rejected_codes`에 들어가고 `have`에서 빠진다 | [#28](https://github.com/younghwan91/scalp-it/issues/28) |
+| A-09(나머지) | P-mid | `src/scalp_it/realtime/collector.py:1017-1028`(`_try`의 `except Exception`이 모든 오류를 순단으로 취급) | SQLSTATE 22·23·42 계열(`DataError`·`IntegrityError`·`ProgrammingError`)이면 배치를 반으로 쪼개 범인 행만 격리 파일로 빼고 나머지는 넣는다. 순단은 지금처럼 보존·재연결 | 불량 행 1개가 섞인 배치 목에서 나머지 행이 들어가고 격리 파일에 1행이 남는다. 순단 목은 기존 동작 그대로 | [#31](https://github.com/younghwan91/scalp-it/issues/31) |
+| A-08 | P-mid | `src/scalp_it/cli_pair_detect.py:1570-1600`(try가 프레임 전체) | try를 틱 단위로 좁히고(가드→실행기→감지기 순서 유지) `traceback.print_exc()` | 틱 X에서 detector가 예외를 내도 같은 프레임의 틱 Y가 `guard.on_tick`·`executor.on_tick`에 도달한다(테스트) | [#30](https://github.com/younghwan91/scalp-it/issues/30) |
+| A-11 | P-mid | `src/scalp_it/realtime/collector.py:643-690`(`add_codes`), `:692-`(`remove_codes`). 호출 태스크 3개: `_watch_leader_scan`(`cli_pair_detect.py:717`), `_watch_collect_fill`(`:936`), `_watch_breaking_materials`(`:1044`) | `asyncio.Lock` 하나로 `add_codes`·`remove_codes` 전체를 감싼다 | `ws.send`가 양보하는 목에서 두 태스크가 동시에 추가해도 `have`가 등록 한도를 넘지 않는다 | [#33](https://github.com/younghwan91/scalp-it/issues/33) |
 | A-16 | P-low | `src/scalp_it/realtime/collector.py:1222-1229`(`dry_run`: `json.loads(await ws.recv())` 2회, `open_timeout` 없음) | `_recv_reply`로 바꾸고 `open_timeout=5.0` | 사이에 PING이 끼는 목에서 LOGIN·REG 판정이 맞다 | — |
 | A-17 | P-low | `src/scalp_it/cli_tick.py:180-181`(낡은 `conn`, 전 테이블 count) | try로 감싸고 `collector._conn` 사용, 당일 범위로 한정 | 재연결 뒤 종료해도 exit 0 | — |
 | A-18 | P-low | `src/scalp_it/cli_pair_detect.py:960-972`(collector A의 커넥션을 빌려 SELECT, rollback·close 없음) | 실패 시 `conn.rollback()`, `finally: cur.close()`. 가능하면 전용 단명 커넥션 | SELECT 실패 목 뒤 collector insert가 `InFailedSqlTransaction` 없이 성공 | — |
@@ -62,7 +69,7 @@ main 머지분은 다음 평일 07:50에 라이브가 된다는 점을 잊지 �
 
 | ID | 우선 | 현재 위치 | 제안 | 완료 조건 | 이슈 |
 |---|---|---|---|---|---|
-| P4·P5 | P-mid | `src/scalp_it/realtime/tiger_shadow.py:55-56`·`:145-148`·`:200-201`(체결강도 이력 무한 증가), `:70`·`:121-135`(`_dstr_rows` 무한 증가 + 매분 `sorted`) | 30초 창 deque로 잘라내기, 분위는 `np.quantile`(linear) 또는 증분 정렬 | 리플레이 엔진 `scripts/tiger_86/engine.py`와 같은 입력에서 신호가 동일(패리티 테스트, §3.7). 하루치 합성 입력에서 상주 메모리가 일정 | ISSUE_P4P5 |
+| P4·P5 | P-mid | `src/scalp_it/realtime/tiger_shadow.py:55-56`·`:145-148`·`:200-201`(체결강도 이력 무한 증가), `:70`·`:121-135`(`_dstr_rows` 무한 증가 + 매분 `sorted`) | 30초 창 deque로 잘라내기, 분위는 `np.quantile`(linear) 또는 증분 정렬 | 리플레이 엔진 `scripts/tiger_86/engine.py`와 같은 입력에서 신호가 동일(패리티 테스트, §3.7). 하루치 합성 입력에서 상주 메모리가 일정 | [#29](https://github.com/younghwan91/scalp-it/issues/29) |
 | P6 | P-mid | `src/scalp_it/realtime/collector.py:778-781`, `src/scalp_it/cli_pair_detect.py:1572` | 파싱 결과를 `on_frame(msg, ticks, quotes)`로 넘기고 감지기는 읽기만 | 프레임당 `parse_real_message` 1회. 감지기가 행 dict를 바꾸지 않는다는 테스트 | — |
 | P7 | P-mid | `src/scalp_it/realtime/pair_detector.py:1065`(`_leader_trigger`가 상한가 판정 전에 `_ret` 계산), `_price_at :1238` | 상한가 근접 판정 뒤로 `_ret` 이동 | 기존 감지기 테스트 그대로 통과, `kind is None` 틱에서 `_price_at` 호출 0회 | — |
 | P8 | P-mid | `src/scalp_it/realtime/pair_detector.py:968-973`(벽 이력 240초 보관, 3초 창만 사용), `:724`·`:1002`(`_sells`/`_sell_krw`) | 실제 창 길이로 자르기, 매도 합은 러닝 합 | 판정 동일(기존 테스트), 이력 길이가 창 길이로 제한 | — |
@@ -73,7 +80,7 @@ main 머지분은 다음 평일 07:50에 라이브가 된다는 점을 잊지 �
 
 | ID | 우선 | 현재 위치 | 제안 | 완료 조건 | 이슈 |
 |---|---|---|---|---|---|
-| A-13 | P-mid | `src/scalp_it/realtime/collector.py:480`(기본 로거 `print`), `src/scalp_it/cli_pair_detect.py:1271`(실행기 `notice=print`), `:1599`(예외 문자열만), `src/scalp_it/realtime/alerts.py:54,63,91,106,120,128` | 라이브 데몬 로그 줄마다 `HH:MM:SS.mmm` 접두, 예외 처리 지점에 traceback. 사용자용 요약 print는 그대로 | `data/pair_detect.log`의 경보·끊김·예외 줄이 모두 시각을 갖는다(로거 단위 테스트) | ISSUE_A13 |
+| A-13 | P-mid | `src/scalp_it/realtime/collector.py:480`(기본 로거 `print`), `src/scalp_it/cli_pair_detect.py:1271`(실행기 `notice=print`), `:1599`(예외 문자열만), `src/scalp_it/realtime/alerts.py:54,63,91,106,120,128` | 라이브 데몬 로그 줄마다 `HH:MM:SS.mmm` 접두, 예외 처리 지점에 traceback. 사용자용 요약 print는 그대로 | `data/pair_detect.log`의 경보·끊김·예외 줄이 모두 시각을 갖는다(로거 단위 테스트) | [#32](https://github.com/younghwan91/scalp-it/issues/32) |
 
 ### 2.5 운영·크론 위생
 
@@ -104,7 +111,7 @@ main 머지분은 다음 평일 07:50에 라이브가 된다는 점을 잊지 �
 
 | ID | 우선 | 현재 위치 | 제안 | 완료 조건 | 이슈 |
 |---|---|---|---|---|---|
-| C-02 | P-mid | `scripts/README.md:3`("39개 파일 전부 살아있는 코드"). 색인이 가리키는 파일 18개가 없고, 크론이 부르는 `preopen_check.sh`·`collect_health.py`·`filter_counterfactual.py`·`etf_strength_81.py`·`nightly_pair_sweep.py`·`forward_verdicts.py`가 빠져 있다 | `git ls-files scripts/` 기준으로 다시 만들고 크론 호출분을 "운영" 절 맨 위로 | "README에 적힌 `scripts/*` 파일이 존재하고, 크론이 부르는 스크립트가 README에 있다"는 정적 테스트 | ISSUE_C02 |
+| C-02 | P-mid | `scripts/README.md:3`("39개 파일 전부 살아있는 코드"). 색인이 가리키는 파일 18개가 없고, 크론이 부르는 `preopen_check.sh`·`collect_health.py`·`filter_counterfactual.py`·`etf_strength_81.py`·`nightly_pair_sweep.py`·`forward_verdicts.py`가 빠져 있다 | `git ls-files scripts/` 기준으로 다시 만들고 크론 호출분을 "운영" 절 맨 위로 | "README에 적힌 `scripts/*` 파일이 존재하고, 크론이 부르는 스크립트가 README에 있다"는 정적 테스트 | [#34](https://github.com/younghwan91/scalp-it/issues/34) |
 | C-05 | P-low | `docs/guide.md:109`("45종목"), `:120`("v0.7.0"; 핀은 `krx-quant-core[db]==0.9.0`) | 두 줄 고치거나 운영표를 지우고 ARCHITECTURE.md로 링크 | — | — |
 
 ## 3. 아키텍처 확장 방향 (엔지니어링)
@@ -160,9 +167,9 @@ D2~D8을 지우기 전에, 그 함수가 잠긴 사전등록(`docs/research/manj
   dry-run에서는 드러나지 않는다.
 - 선택지: (a) 불타기를 끈다(`pyramid_arms` 비움) — 가드가 정본. (b) 이 실행기가 연 포지션의 종목만 추가매수에서 가드 예외로 둔다
   (예외 집합은 실행기가 관리, 계좌의 다른 보유는 계속 차단). (c) 현 상태 유지 — 불타기는 사실상 죽은 기능.
-- `--confirm-real` 재개(PROMOTION_CHECKLIST) 전에 정해야 한다. 이슈: ISSUE_PYRAMID
+- `--confirm-real` 재개(PROMOTION_CHECKLIST) 전에 정해야 한다. 이슈: [#27](https://github.com/younghwan91/scalp-it/issues/27)
 
 ### 5.2 장중 REG 응답 짝짓기 실서버 스모크
 A-04 나머지를 고치려면 키움 장중 REG 응답이 어느 배치에 대한 것인지(응답 필드·순서) 실서버에서 확인해야 한다.
 장중에는 같은 App key로 손으로 붙지 않으므로(라이브 소켓이 밀려난다) 장외 시간에 별도 키나 모의서버로 하는 스모크 일정과
-방식을 정해 주어야 한다. 이슈: ISSUE_A04
+방식을 정해 주어야 한다. 이슈: [#28](https://github.com/younghwan91/scalp-it/issues/28)
