@@ -58,6 +58,14 @@ DEFAULT_WATCHLIST_PATH = "data/pair_watchlist.json"
 
 _TICK_COLS = "code, ts, price, volume, best_bid, side"
 
+# ---- 장중 감시자 주기 하한(초). CLI 인자가 이보다 작아도 이 값으로 올린다 — 값은 옮기기 전 리터럴 그대로.
+_PROGRAM_FLOW_MIN_INTERVAL_S = 30.0    # 프로그램 수급(--program-interval)
+_LEADER_SCAN_MIN_INTERVAL_S = 5.0      # 대장 스캔(--leader-scan-interval)
+_COLLECT_FILL_MIN_INTERVAL_S = 0.5     # 수집 채움(--collect-fill-interval)
+_BREAKING_MIN_INTERVAL_S = 30.0        # 장중 돌발 공시(--breaking-interval)
+#: 오후 신규 진입 차단(--no-entry-after) 확인 주기(초).
+_NO_ENTRY_AFTER_POLL_S = 20.0
+
 
 def _resolve_dsn(dsn: str | None) -> str | None:
     """``--dsn`` 우선, 비었으면 **호출 시점의** ``KR_QUANT_DB`` (옛 ``args.dsn or os.environ.get(...)``)."""
@@ -663,7 +671,7 @@ async def _watch_program_flow(
     day = _date.today().strftime("%Y%m%d")  # noqa: DTZ011 — KST naive, 프로젝트 표준
     was = False
     while True:
-        await asyncio.sleep(max(30.0, args.program_interval))
+        await asyncio.sleep(max(_PROGRAM_FLOW_MIN_INTERVAL_S, args.program_interval))
         try:
             rows = await asyncio.to_thread(
                 client.fetch_program_rows, day=day, market=args.program_market)
@@ -758,7 +766,7 @@ async def _watch_leader_scan(
     loop = asyncio.get_running_loop()
 
     while True:
-        await asyncio.sleep(max(5.0, args.leader_scan_interval))
+        await asyncio.sleep(max(_LEADER_SCAN_MIN_INTERVAL_S, args.leader_scan_interval))
         try:
             # 만쥬는 오전에 그날 대장을 낙점한다. 창을 벗어나면 **새 대장만** 안
             # 받는다 — 이미 붙은 종목은 종일 그대로 돈다.
@@ -929,7 +937,7 @@ async def _watch_entry_cutoff(
     if guard is None or not args.no_entry_after.strip():
         return
     while True:
-        await asyncio.sleep(20.0)
+        await asyncio.sleep(_NO_ENTRY_AFTER_POLL_S)
         hhmm = datetime.now().strftime("%H%M")  # noqa: DTZ005 — KST naive
         if past_cutoff(hhmm, args.no_entry_after):
             guard.set_size_multiplier(0.0)
@@ -1043,7 +1051,7 @@ async def _watch_collect_fill(
             bus.notice(f"[수집채움] 실패(계속): {exc}")
         # 하한 0.5초는 설정 실수(0)로 바쁜 루프가 되는 걸 막는 용도다.
         # 실제 운영값은 cron 의 60초다.
-        await asyncio.sleep(max(0.5, args.collect_fill_interval))
+        await asyncio.sleep(max(_COLLECT_FILL_MIN_INTERVAL_S, args.collect_fill_interval))
 
 
 async def _watch_breaking_materials(
@@ -1074,7 +1082,7 @@ async def _watch_breaking_materials(
     if seed:
         cursor = seed[-1][0]
     while True:
-        await asyncio.sleep(max(30.0, args.breaking_interval))
+        await asyncio.sleep(max(_BREAKING_MIN_INTERVAL_S, args.breaking_interval))
         try:
             rows = fetch_new_disclosures(args.dart_db, day=day, after_rcept=cursor)
             if not rows:

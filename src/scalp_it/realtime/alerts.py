@@ -30,6 +30,9 @@ if TYPE_CHECKING:
 
 __all__ = ["AlertBus", "AlertSink", "DiscordSink", "LogFileSink", "build_default_bus"]
 
+#: Discord 웹훅 POST 타임아웃(초) 기본값. 알림이 감지 루프를 오래 붙잡지 않게 짧게 둔다.
+DISCORD_TIMEOUT_S = 5.0
+
 
 class AlertSink(Protocol):
     def emit(self, alert: Alert) -> None: ...
@@ -67,7 +70,8 @@ class LogFileSink:
 class DiscordSink:
     """Discord 웹훅 훅. URL 없으면 비활성(``enabled=False``)."""
 
-    def __init__(self, webhook_url: str | None = None, *, timeout: float = 5.0) -> None:
+    def __init__(self, webhook_url: str | None = None, *,
+                 timeout: float = DISCORD_TIMEOUT_S) -> None:
         self.webhook_url = webhook_url or AlertSettings.from_env().discord_webhook
         self.timeout = timeout
 

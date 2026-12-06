@@ -60,6 +60,8 @@ THEME_GROUP_ROWS_KEY = "thema_grp"
 THEME_MEMBER_ROWS_KEY = "thema_comp_stk"
 
 _JSON_CT = "application/json;charset=UTF-8"
+#: 키움 REST 호출(httpx) 타임아웃(초) — 클라이언트를 주입하지 않을 때의 기본값.
+HTTP_TIMEOUT_S = 30.0
 _KEY_ENV = KIWOOM_APP_KEY_ENV
 _SECRET_ENV = KIWOOM_APP_SECRET_ENV
 
@@ -260,7 +262,7 @@ class KiwoomClient:
             raise KiwoomError("인증 정보가 비어 있다.")
         self._appkey = appkey
         self._secretkey = secretkey
-        self._client = client or httpx.Client(timeout=30.0)
+        self._client = client or httpx.Client(timeout=HTTP_TIMEOUT_S)
         self._sleep = sleep
         self._max_retries = max(1, int(max_retries))
         self._sleeper = sleeper or time.sleep

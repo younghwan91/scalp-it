@@ -46,6 +46,22 @@ WS_URL_MOCK = "wss://mockapi.kiwoom.com:10000/api/dostk/websocket"
 
 REG_LIMIT = 100  # 커넥션당 등록(종목×type) 한도 실측치
 
+# ---- 수집 루프 상수 (값은 옮기기 전 리터럴 그대로. 설계: docs/design/typed-config-and-schemas.md)
+#: flush 주기 기본값(초). 생성자 ``flush_interval`` 기본값이다.
+DEFAULT_FLUSH_INTERVAL_S = 1.5
+#: flush 주기 하한(초) — 더 짧게 주면 이 값으로 올린다.
+_MIN_FLUSH_INTERVAL_S = 0.2
+#: 재연결 백오프 상한 기본값(초). 시세 피드에서 백오프 1초는 결측 1초다(test_collector_reconnect).
+DEFAULT_MAX_BACKOFF_S = 5.0
+#: 재연결 백오프 시작값(초). 실패마다 2배, 붙으면 이 값으로 되돌린다.
+_INITIAL_BACKOFF_S = 1.0
+#: WS 핸드셰이크 타임아웃(초) — websockets 기본 10초를 그대로 쓰지 않는다(2026-10-02).
+WS_OPEN_TIMEOUT_S = 5.0
+#: LOGIN·REG 응답을 기다리는 시한(초). 사이에 온 PING 은 되돌려주며 계속 기다린다.
+HANDSHAKE_REPLY_TIMEOUT_S = 10.0
+#: 제어 프레임(SYSTEM 등) 로그 한 줄의 최대 길이.
+_CONTROL_LOG_MAXLEN = 300
+
 # --------------------------------------------------------------- FID 매핑(표준값)
 
 # 0B 주식체결
@@ -460,12 +476,12 @@ class KiwoomRealtimeCollector:
         types: Sequence[str] = (TYPE_TRADE, TYPE_QUOTE),
         url: str = WS_URL,
         per_conn: int | None = None,
-        flush_interval: float = 1.5,
+        flush_interval: float = DEFAULT_FLUSH_INTERVAL_S,
         store: bool = True,
         trade_date: date | None = None,
         on_frame: Callable[[dict], None] | None = None,
         reg_limit: int = REG_LIMIT,
-        max_backoff: float = 5.0,
+        max_backoff: float = DEFAULT_MAX_BACKOFF_S,
         log: Callable[[str], None] | None = None,
         spool_dir: str | Path | None = None,
         quote_events: bool | None = None,
@@ -476,7 +492,7 @@ class KiwoomRealtimeCollector:
         self._conn = conn
         self._dsn = dsn  # DB 순단 시 재연결용
         self._store = store
-        self._flush_interval = max(0.2, float(flush_interval))
+        self._flush_interval = max(_MIN_FLUSH_INTERVAL_S, float(flush_interval))
         self._trade_date = trade_date or date.today()  # noqa: DTZ011 — KST naive, 프로젝트 표준
         self._on_frame = on_frame
         self._max_backoff = max_backoff
@@ -586,11 +602,11 @@ class KiwoomRealtimeCollector:
         # open_timeout: 기본 10초를 그대로 쓰면 죽은 엔드포인트에 매번 10초를 버린다.
         #   2026-10-02 에 핸드셰이크 타임아웃 27회 + 백오프 30초가 겹쳐 2~7분 공백이 85개 생겼다.
         return await websockets.connect(self._url, ping_interval=None, max_size=None,
-                                        open_timeout=5.0)
+                                        open_timeout=WS_OPEN_TIMEOUT_S)
 
     async def _connection_loop(self, idx: int, codes: list[str]) -> None:
         grp_no = str(idx + 1)
-        backoff = 1.0
+        backoff = _INITIAL_BACKOFF_S
         while not self._stop.is_set():
             try:
                 ws = await self._connect()
@@ -602,7 +618,7 @@ class KiwoomRealtimeCollector:
             try:
                 async with ws:
                     await self._login_and_reg(ws, grp_no, codes)
-                    backoff = 1.0  # 성공적으로 붙었으면 백오프 리셋
+                    backoff = _INITIAL_BACKOFF_S  # 성공적으로 붙었으면 백오프 리셋
                     # 장중 추가(만쥬 §6)를 보내려면 살아 있는 소켓이 필요하다.
                     self._live_ws[grp_no] = (ws, codes)
                     await self._listen(ws)
@@ -718,7 +734,7 @@ class KiwoomRealtimeCollector:
         return drop
 
     @staticmethod
-    async def _recv_reply(ws, *, timeout: float = 10.0) -> dict:
+    async def _recv_reply(ws, *, timeout: float = HANDSHAKE_REPLY_TIMEOUT_S) -> dict:
         """``return_code`` 가 실린 응답이 올 때까지 받는다. **중간에 오는 PING 은 되돌려준다.**
 
         2026-10-02 로그에 `REG 실패: {'trnm': 'PING'}` 이 찍혔다 — 핸드셰이크 응답을 recv() 한 번으로
@@ -813,7 +829,8 @@ class KiwoomRealtimeCollector:
             return
         trnm = msg.get("trnm")
         if trnm == "SYSTEM":
-            self._log(f"[SYSTEM] {json.dumps(msg, ensure_ascii=False, default=str)[:300]}")
+            text = json.dumps(msg, ensure_ascii=False, default=str)
+            self._log(f"[SYSTEM] {text[:_CONTROL_LOG_MAXLEN]}")
             return
         rc = str(msg.get("return_code", "0")).strip()
         if rc in ("0", ""):
