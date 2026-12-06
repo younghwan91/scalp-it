@@ -348,3 +348,218 @@ def test_offloaded_flush_reconnects_via_env_dsn_in_db_thread(tmp_path, monkeypat
         assert count_ticks(check) == 1
     finally:
         check.close()
+
+
+# ── 리뷰 후속(#43): statement_timeout · 지연 경보 · 종료 상한 · 버퍼별 예외 · 옛 커넥션 닫기 ──────
+
+
+class _PgConn:
+    """psycopg2 커넥션처럼 보이는 가짜(is_postgres 는 클래스 모듈 이름으로 판정한다)."""
+
+    def __init__(self):
+        self.executed: list[str] = []
+        self.commits = 0
+        self.closed = False
+
+    def cursor(self):
+        conn = self
+
+        class _Cur:
+            def execute(self, sql, params=None):
+                conn.executed.append(sql)
+
+            def close(self):
+                pass
+
+        return _Cur()
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+_PgConn.__module__ = "psycopg2.extensions"
+
+
+def test_statement_timeout_is_set_on_collector_connections_and_reconnects(monkeypatch):
+    import scalp_it.realtime.collector as collector_mod
+
+    first = _PgConn()
+    c = KiwoomRealtimeCollector("tok", ["005930"], conn=first, dsn="postgresql://u@h/x",
+                                quote_events=False, log=lambda m: None)
+    c._flush()                                   # 첫 flush 가 처음 커넥션에 시한을 건다
+    want = f"SET statement_timeout = {collector_mod.DB_STATEMENT_TIMEOUT_MS}"
+    assert first.executed == [want] and first.commits == 1
+    c._flush()
+    assert first.executed == [want], "같은 커넥션에 매번 다시 걸 필요는 없다"
+
+    made: list[_PgConn] = []
+    monkeypatch.setattr(store_mod, "connect", lambda dsn=None: made.append(_PgConn()) or made[-1])
+    assert c._reconnect_db() is True
+    assert made[0].executed == [want], "재연결한 커넥션에도 바로 건다"
+    assert first.closed is False, "호출부가 넘긴 커넥션은 호출부가 닫는다(cli_tick 이 끝에 집계한다)"
+    assert c._reconnect_db() is True
+    assert made[0].closed is True, "재연결로 만든 옛 커넥션은 닫는다"
+    c._shutdown_db_pool()
+    assert made[1].closed is True and c._conn is None
+
+
+def test_hung_flush_warns_once_and_shutdown_spools_everything(fake, tmp_path, monkeypatch):
+    """DB 가 걸려 insert 가 안 돌아온다 — 경보를 한 번 찍고, 종료는 상한 안에 끝나며 버퍼 전부가 스풀에 남는다."""
+    import scalp_it.realtime.collector as collector_mod
+
+    monkeypatch.setattr(collector_mod, "FINAL_FLUSH_TIMEOUT_S", 0.3)
+    fake.gate = threading.Event()
+    logs: list[str] = []
+    spool = tmp_path / "spool"
+    c = KiwoomRealtimeCollector(
+        "tok", ["005930"], conn=_FakeConn(), store=True, quote_events=False,
+        flush_interval=0.2, log=logs.append, spool_dir=spool,
+    )
+
+    async def _hang():
+        await asyncio.Event().wait()
+
+    c._connect = _hang
+    c._tick_buf.extend(_rows(0, 3))
+
+    async def main():
+        run = asyncio.create_task(c.run())
+        await _wait(fake.entered)
+        c._tick_buf.extend(_rows(3, 5))
+        for _ in range(300):                     # 주기 0.2초 × 3 을 넘기면 경보
+            if any("초째 안 끝남" in m for m in logs):
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.5)                 # 더 기다려도 경보는 한 번뿐
+        c.stop()
+        await asyncio.wait_for(run, _WAIT_S)     # 종료가 걸린 DB 를 기다리며 멈추지 않는다
+
+    try:
+        asyncio.run(main())
+        assert sum("초째 안 끝남" in m for m in logs) == 1, logs
+        assert any("비상" in m or "스풀에 남긴다" in m for m in logs), logs
+        path = spool / "ticks.jsonl"
+        assert [json.loads(ln) for ln in path.read_text().splitlines()] == _rows(0, 5)
+    finally:
+        fake.gate.set()                          # 걸린 DB 스레드를 풀어 테스트가 끝나게 한다
+        if c._db_pool is not None:
+            c._db_pool.shutdown(wait=True)
+    # 늦게 성공한 insert 가 비상 스풀을 지우지 않는다(펜스) — 다음 프로세스가 멱등하게 다시 넣는다.
+    assert [json.loads(ln) for ln in (spool / "ticks.jsonl").read_text().splitlines()] == _rows(0, 5)
+
+
+def test_unexpected_exception_in_one_buffer_does_not_discard_the_others(fake, tmp_path):
+    logs: list[str] = []
+    c = _collector(spool_dir=tmp_path / "spool", logs=logs)
+    c._tick_buf.extend(_rows(0, 2))
+    c._quote_buf.extend(_rows(10, 12))
+    real_clear = c._clear_spool
+
+    def _broken_clear(buf_attr):
+        if buf_attr == "_quote_buf":
+            raise RuntimeError("bug in spool bookkeeping")
+        real_clear(buf_attr)
+
+    c._clear_spool = _broken_clear
+
+    async def main():
+        await c._flush_async()
+        assert c._tick_buf == [] and c.ticks_stored == 2      # 다른 버퍼는 정상 반영
+        assert c._quote_buf == _rows(10, 12)                   # 예외 난 버퍼는 그대로
+        assert c.quotes_stored == 0
+        assert c._spooled["_quote_buf"] == KiwoomRealtimeCollector._SPOOL_DIRTY
+        c._clear_spool = real_clear
+        await c._flush_async()
+        c._shutdown_db_pool()
+
+    asyncio.run(main())
+    assert any("flush 예외(_quote_buf)" in m for m in logs), logs
+    assert c._quote_buf == [] and c.quotes_stored == 2
+
+
+def test_outer_flush_exception_marks_spool_dirty(fake, tmp_path):
+    c = _collector(spool_dir=tmp_path / "spool")
+    c._tick_buf.extend(_rows(0, 2))
+    c._spooled["_tick_buf"] = 2
+
+    def _boom(snap):
+        raise RuntimeError("unexpected")
+
+    c._flush_io = _boom
+
+    async def main():
+        await c._flush_async()
+        c._shutdown_db_pool()
+
+    asyncio.run(main())
+    assert c._tick_buf == _rows(0, 2)
+    assert c._spooled["_tick_buf"] == KiwoomRealtimeCollector._SPOOL_DIRTY
+
+
+# ── 수집채움 전용 커넥션: 조회 뒤 트랜잭션을 끝내고 닫는다(idle in transaction 방지) ──────────
+
+
+class _FillConn:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.commits = 0
+        self.closed = False
+
+    def cursor(self):
+        conn = self
+
+        class _Cur:
+            def execute(self, sql, params=None):
+                if conn.fail:
+                    raise RuntimeError("db down")
+
+            def fetchall(self):
+                return []
+
+        return _Cur()
+
+    def commit(self):
+        self.commits += 1
+
+    def close(self):
+        self.closed = True
+
+
+class _Bus:
+    def __init__(self):
+        self.notes: list[str] = []
+
+    def notice(self, msg):
+        self.notes.append(msg)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("close_conn", [False, True])
+def test_collect_fill_query_ends_its_transaction(fail, close_conn):
+    from types import SimpleNamespace
+
+    from scalp_it import cli_pair_detect as C
+
+    conn, bus = _FillConn(fail=fail), _Bus()
+    args = SimpleNamespace(collect_fill_pool=10)
+    asyncio.run(C._watch_collect_fill(None, None, bus, args, conn, close_conn=close_conn))
+    assert conn.commits == 1, "조회 트랜잭션을 끝내지 않으면 세션이 장 끝까지 idle in transaction 이다"
+    assert conn.closed is close_conn
+    assert bus.notes                              # 후보 0 또는 조회 실패로 비활성 — 여기서 끝난다
+
+
+def test_run_live_gives_collect_fill_its_own_short_lived_connection():
+    import inspect
+
+    from scalp_it import cli_pair_detect as C
+
+    src = inspect.getsource(C.run_live)
+    assert "fill_conn = connect(" in src
+    assert "_watch_collect_fill(collector, detector, bus, args, fill_conn," in src
+    assert "close_conn=True" in src
