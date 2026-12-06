@@ -230,7 +230,8 @@ SQLite 파일: `data/dart.db`(`disclosures`, `dart/store.py:22`), `data/news.db`
 
 ### 5.4 환경변수
 
-값은 적지 않는다. 이름과 읽는 위치만 적는다.
+값은 적지 않는다. 이름과 읽는 위치만 적는다. 2026-12 부터 `src/` 의 읽기는 전부 `src/scalp_it/settings.py` 를 거친다
+(아래 "읽는 곳" 은 그 값을 쓰는 호출부. 옮긴 내역은 [`docs/design/typed-config-and-schemas.md`](docs/design/typed-config-and-schemas.md)).
 
 | 이름 | 용도 | 읽는 곳 | 필수 |
 |---|---|---|---|
