@@ -77,7 +77,7 @@ from typing import Any, ClassVar, NamedTuple
 
 import httpx
 from krx_quant_core.execution import OrderBlocked as _CoreOrderBlocked
-from krx_quant_core.execution import OrderGuard, OrderResult, cancel_body
+from krx_quant_core.execution import OrderGuard, OrderResult, cancel_body, evaluate_order
 from krx_quant_core.execution import OrderGuardConfig as _CoreOrderGuardConfig
 from krx_quant_core.execution import OrderIntent as _CoreOrderIntent
 
@@ -304,6 +304,9 @@ class KiwoomOrderClient:
             guard or OrderGuardConfig(), clock=self._clock, code_names=HELD_STOCK_NAMES
         )
         self._account_no: str | None = None
+        # 세션 시작 때 계좌 보유(:meth:`refresh_blocklist_from_account`). 불타기 예외(#27)가
+        # 절대 풀지 않는 매수 차단이다 — 실행기가 연 포지션일 수 없는, 원래 들고 있던 종목.
+        self._startup_held: frozenset[str] = frozenset()
         # 주문 직전 실시간 잔고조회로 보유종목 매수를 이중차단(fail-closed).
         self._verify_holdings = bool(verify_holdings_before_order)
         self._holdings_ttl = float(holdings_ttl)
@@ -618,6 +621,52 @@ class KiwoomOrderClient:
         # N-1: 동적 보유분은 **매수 전용** 집합에 병합(guard.blocklist 를 건드리지 않는다).
         return self._order_guard.holdings_reason(intent, held)
 
+    def _own_add_on_reason(self, intent: OrderIntent, ref_price: float | None,
+                           own_qty: int) -> str | None:
+        """실행기 자신의 포지션에 대한 불타기 추가매수 판정(#27). None 이면 통과.
+
+        추가매수 종목은 정의상 이미 보유 중이라 일반 경로(:meth:`_preorder_holdings_guard`)는
+        늘 막는다. 이 경로는 그 종목 **하나만** 보유 차단에서 빼되, 아래를 전부 만족할 때만이다.
+
+        1. 환경변수 보유 종목·설정 블록리스트(``guard.blocklist``)가 아니다 — 양방향 절대 차단.
+        2. 세션 시작 때 계좌에 있던 종목이 아니다(:meth:`refresh_blocklist_from_account`) — 절대 차단.
+        3. 잔고 스냅샷이 신선하다(묵음·조회 실패면 일반 경로와 같은 사유로 fail-closed).
+        4. 계좌의 그 종목 수량이 실행기가 들고 있다고 믿는 수량(``own_qty``)과 **정확히 같다** —
+           다르면 손으로 산(또는 외부) 주식이 섞였거나 장부가 어긋난 것이므로 막는다.
+
+        "이 실행기가 오늘 연 포지션의 추가매수" 라는 사실 자체는 호출부(:class:`OrderExecutor`
+        ``_maybe_pyramid``)만 안다 — 그 밖의 매수는 이 경로를 타지 않는다. 다른 보유 종목은
+        평소처럼 매수 차단 집합에 병합하고, 나머지 판정(화이트리스트·수량·가격·횟수)은 코어
+        :func:`evaluate_order` 그대로다.
+        """
+        og = self._order_guard
+        code = intent.code
+        if code in og.config.blocklist:
+            return self.guard_reason(intent, ref_price)   # "블록리스트 차단" — 예외 없음
+        if not self._verify_holdings:
+            # 잔고 검증이 꺼져 있으면 일반 경로가 실시간 보유 차단을 하지 않는다 — 예전 그대로.
+            return self._preorder_holdings_guard(intent) or self.guard_reason(intent, ref_price)
+        if code in self._startup_held:
+            return f"불타기 예외 불가 — 세션 시작 때 이미 보유한 종목(매수 차단) — {code}"
+        try:
+            rows = self.holdings()
+            acct_qty = sum(int(h.get("qty") or 0) for h in rows if h["code"] == code)
+            others = {h["code"] for h in rows} - {code}
+        except (KiwoomError, httpx.HTTPError, ValueError, KeyError) as exc:
+            return f"주문 직전 잔고조회 실패 → fail-closed 로 주문 거부: {exc}"
+        if acct_qty != int(own_qty):
+            return (f"불타기 예외 불가 — 계좌 보유 {acct_qty}주 ≠ 실행기 보유 {int(own_qty)}주"
+                    f"(수동·외부 보유 혼입 또는 장부 불일치 의심, 매수 차단) — {code}")
+        if others:
+            og.block_buys(others)
+        og.observe_day()
+        return evaluate_order(
+            intent, ref_price, og.config,
+            dynamic_buy_block=og.dynamic_buy_block - {code},
+            orders_total=og.count_total, orders_by_code=og.count_by_code,
+            code_names=HELD_STOCK_NAMES,
+        )
+
     def allow_codes(self, codes: Sequence[str]) -> None:
         """장중에 붙은 종목을 주문 화이트리스트에 더한다.
 
@@ -634,7 +683,9 @@ class KiwoomOrderClient:
 
         반환: 새로 추가된 보유 코드 집합.
         """
-        return self._order_guard.block_buys([h["code"] for h in self.holdings()])
+        held = self._order_guard.block_buys([h["code"] for h in self.holdings()])
+        self._startup_held = self._startup_held | frozenset(held)
+        return held
 
     def current_price(self, code: str) -> int:
         """``ka10001`` 현재가(부호 제거). 가격 범위 가드·참조가로 쓴다."""
@@ -705,6 +756,7 @@ class KiwoomOrderClient:
         *,
         live: bool = False,
         ref_price: float | None = None,
+        own_add_on_qty: int | None = None,
     ) -> OrderResult:
         """주문을 낸다. **기본은 dry-run** — ``live=True`` 라야 진짜 POST.
 
@@ -713,9 +765,17 @@ class KiwoomOrderClient:
 
         매수는 **주문 직전 실시간 잔고조회(fail-closed)** 로 보유종목을 한 번 더
         차단한다 — 환경변수 보유 종목 + 현재 보유 전종목. dry-run 도 동일 경로.
+
+        ``own_add_on_qty`` 는 실행기가 **자기가 연 포지션**에 불타기 추가매수를 낼 때만 준다
+        (그 포지션의 현재 보유 수량). 그때만 :meth:`_own_add_on_reason` 이 그 종목 하나를
+        보유 차단에서 뺀다(#27). 그 밖의 매수는 None — 보유 종목이면 늘 막힌다.
         """
         self.last_timing = None
-        reason = self._preorder_holdings_guard(intent) or self.guard_reason(intent, ref_price)
+        if own_add_on_qty is not None and intent.side == "buy":
+            reason = self._own_add_on_reason(intent, ref_price, own_add_on_qty)
+        else:
+            reason = (self._preorder_holdings_guard(intent)
+                      or self.guard_reason(intent, ref_price))
         if reason is not None:
             result = OrderResult(intent=intent, dry_run=not live, submitted=False,
                                  blocked=True, blocked_reason=reason)
@@ -787,10 +847,11 @@ class KiwoomOrderClient:
     # ----- 편의 --------------------------------------------------------------
 
     def buy_limit(self, code: str, qty: int, price: int, *, live: bool = False,
-                  ref_price: float | None = None, exchange: str = DEFAULT_EXCHANGE) -> OrderResult:
+                  ref_price: float | None = None, exchange: str = DEFAULT_EXCHANGE,
+                  own_add_on_qty: int | None = None) -> OrderResult:
         intent = OrderIntent(side="buy", code=normalize_code(code), qty=int(qty),
                              price=int(price), exchange=exchange)
-        return self.submit(intent, live=live, ref_price=ref_price)
+        return self.submit(intent, live=live, ref_price=ref_price, own_add_on_qty=own_add_on_qty)
 
     def sell_limit(self, code: str, qty: int, price: int, *, live: bool = False,
                    ref_price: float | None = None, exchange: str = DEFAULT_EXCHANGE) -> OrderResult:

@@ -422,13 +422,12 @@ class OrderExecutor:
                 )
                 self._reset_add(pos)
                 return
-            if pos.add_deadline is not None and ts >= pos.add_deadline:
-                if self._try_cancel(
-                    pos, "불타기미체결취소", ord_no=pos.add_ord_no, qty=pos.add_pending_qty
-                ):
-                    self._settle_add_cancel(pos, ts, "불타기미체결취소")
-                    pos.pyramid_next += 1  # 이 단계는 건너뛴다 — 재시도 스톰 방지
-                # 취소 실패면 다음 틱 재시도(포지션 유지, add_pending_qty 그대로)
+            # 취소 실패면 다음 틱 재시도(포지션 유지, add_pending_qty 그대로)
+            if (pos.add_deadline is not None and ts >= pos.add_deadline
+                    and self._try_cancel(pos, "불타기미체결취소", ord_no=pos.add_ord_no,
+                                         qty=pos.add_pending_qty)):
+                self._settle_add_cancel(pos, ts, "불타기미체결취소")
+                pos.pyramid_next += 1  # 이 단계는 건너뛴다 — 재시도 스톰 방지
             return
         if pos.pyramid_next >= len(self._pyramid_arms) or pos.entry <= 0:
             return
@@ -451,8 +450,16 @@ class OrderExecutor:
                 )
                 pos.pyramid_next += 1
                 return
+        # live: 이 포지션은 이 실행기가 오늘 연 것이다 — 그 종목 하나만 보유 차단 예외를
+        # 청한다(#27). 계좌 수량이 pos.qty 와 정확히 같아야 통과한다(어댑터가 판정).
+        # dry-run 은 계좌에 실보유가 없으므로 예전 경로 그대로 둔다.
         try:
-            result = self._client.buy_limit(pos.code, add_qty, add_price, live=self._live, ref_price=price)
+            if self._live:
+                result = self._client.buy_limit(pos.code, add_qty, add_price, live=True,
+                                                ref_price=price, own_add_on_qty=pos.qty)
+            else:
+                result = self._client.buy_limit(pos.code, add_qty, add_price, live=False,
+                                                ref_price=price)
         except Exception as exc:  # noqa: BLE001 — N-2 와 동일 원칙: 매수 실패로 크래시 금지
             self._notice(
                 f"[주문][경보] 불타기 실패(예외) — {pos.name}({pos.code}) @ {add_price:,}: "
