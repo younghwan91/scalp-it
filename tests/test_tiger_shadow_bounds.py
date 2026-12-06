@@ -94,7 +94,7 @@ class _OldShadow(TigerShadow):
         i = bisect_right(st.st_secs, s - 30)
         ago = st.st_vals[i - 1] if i else float("nan")
         dstr30 = st.strength - ago
-        if dstr30 == dstr30:  # noqa: PLR0124 — 예전 본문 그대로
+        if dstr30 == dstr30:  # noqa: PLR0124
             self._dstr_rows.append(dstr30)
         if st.pending is not None or st.open is not None or s < st.free:
             return
@@ -118,7 +118,8 @@ class _NewRecording(TigerShadow):
         super()._add_dstr(v)
 
 
-T_OPEN = datetime(2026, 9, 16, 9, 0, 0)  # noqa: DTZ001 — 그림자는 벽시계 시:분:초만 본다
+# 그림자는 벽시계 시:분:초만 본다(naive).
+T_OPEN = datetime(2026, 9, 16, 9, 0, 0)  # noqa: DTZ001
 # (코드, 초당 활동 확률) — 촘촘한 종목과 30초 넘게 비는 성긴 종목을 섞는다.
 CODES = [("A00001", 0.9), ("A00002", 0.6), ("A00003", 0.3), ("A00004", 0.03)]
 
