@@ -534,8 +534,8 @@ class KiwoomOrderClient:
         def _say(text: str) -> None:
             try:
                 say(text)
-            except Exception:  # noqa: BLE001 — 통지 실패가 갱신을 멈추면 안 된다
-                pass
+            except Exception as exc:  # noqa: BLE001 — 통지 실패가 갱신을 멈추면 안 된다
+                print(f"[주문] 잔고 갱신 통지 실패: {exc} — {text}", file=sys.stderr, flush=True)
 
         def _loop() -> None:
             fails = 0

@@ -81,7 +81,7 @@ def test_entries_possible_predicate(order_args, hhmm, cutoff, killed, want):
     order_args.no_entry_after = cutoff
     guard = _Guard()
     guard.killed = killed
-    now = datetime(2026, 12, 7, int(hhmm[:2]), int(hhmm[2:]))
+    now = datetime(2026, 12, 7, int(hhmm[:2]), int(hhmm[2:]))  # noqa: DTZ001 — KST naive
     assert _entries_possible(order_args, guard, now=lambda: now)() is want
 
 

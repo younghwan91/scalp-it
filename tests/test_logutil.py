@@ -127,7 +127,9 @@ def test_discord_failure_is_timestamped(capsys, monkeypatch):
         raise urllib.error.URLError("down")
 
     monkeypatch.setattr(alerts.urllib.request, "urlopen", boom)
-    alerts.DiscordSink("https://example.invalid/hook").notice("킬스위치")
+    sink = alerts.DiscordSink("https://example.invalid/hook")
+    sink.notice("킬스위치")
+    sink.close()   # 전송은 백그라운드 스레드(#26) — 닫으며 flush 한 뒤 본다
     err = capsys.readouterr().err
     assert STAMP_RE.match(err) and "[알림] Discord 웹훅 실패: " in err
 
