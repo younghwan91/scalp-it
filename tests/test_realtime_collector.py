@@ -947,7 +947,7 @@ _REJECT_305005 = {
 }
 
 
-def _live_collector(have):
+def _reply_collector(have):
     logs: list[str] = []
     c = KiwoomRealtimeCollector("tok", list(have), store=False, log=logs.append)
     ws = _FakeWS([], [], c)
@@ -958,7 +958,7 @@ def _live_collector(have):
 def test_rejected_reg_reply_reverts_that_batch():
     import asyncio
 
-    c, ws, logs = _live_collector(["000001"])
+    c, ws, logs = _reply_collector(["000001"])
     ok, _ = asyncio.run(c.add_codes(["000002", "000003"]))
     assert ok == ["000002", "000003"]
     assert c.added_codes == ["000002", "000003"]
@@ -977,7 +977,7 @@ def test_rejected_reg_reply_reverts_that_batch():
 def test_accepted_reg_reply_pops_pending_and_keeps_batch():
     import asyncio
 
-    c, ws, _logs = _live_collector(["000001"])
+    c, ws, _logs = _reply_collector(["000001"])
     asyncio.run(c.add_codes(["000002"]))
     assert list(c._pending_replies["1"]) == [("REG", ["000002"])]
 
@@ -991,7 +991,7 @@ def test_accepted_reg_reply_pops_pending_and_keeps_batch():
 def test_replies_are_matched_in_order_only_second_batch_reverted():
     import asyncio
 
-    c, ws, _logs = _live_collector(["000001"])
+    c, ws, _logs = _reply_collector(["000001"])
 
     async def _two():
         await c.add_codes(["000002"])
@@ -1010,7 +1010,7 @@ def test_replies_are_matched_in_order_only_second_batch_reverted():
 
 
 def test_unmatched_reply_changes_nothing():
-    c, ws, logs = _live_collector(["000001"])
+    c, ws, logs = _reply_collector(["000001"])
     c.added_codes.append("000001")
 
     c._handle_raw(ws, json.dumps(_REJECT_305005, ensure_ascii=False))
@@ -1025,7 +1025,7 @@ def test_unmatched_reply_changes_nothing():
 def test_remove_rejection_does_not_readd():
     import asyncio
 
-    c, ws, logs = _live_collector(["000001", "000002"])
+    c, ws, logs = _reply_collector(["000001", "000002"])
     dropped = asyncio.run(c.remove_codes(["000002"]))
     assert dropped == ["000002"]
     assert list(c._pending_replies["1"]) == [("REMOVE", ["000002"])]
@@ -1043,7 +1043,7 @@ def test_reg_reply_pairs_with_reg_even_after_a_remove():
     """REG·REMOVE 가 섞여 대기 중이면 같은 trnm 의 가장 오래된 것과 짝짓는다."""
     import asyncio
 
-    c, ws, _logs = _live_collector(["000001"])
+    c, ws, _logs = _reply_collector(["000001"])
 
     async def _mixed():
         await c.remove_codes(["000001"])
@@ -1074,7 +1074,7 @@ def test_failed_send_leaves_no_pending_reply():
 
 
 def test_pending_replies_are_bounded():
-    c, _ws, logs = _live_collector([])
+    c, _ws, logs = _reply_collector([])
     for i in range(70):
         c._push_pending("1", "REG", [f"{i:06d}"])
     q = c._pending_replies["1"]
