@@ -7,6 +7,8 @@ New here? Start with the [README](../README.en.md).
 - [Operations (cron, Weekdays)](#operations-cron-weekdays)
 - [DB Dependency (Caution)](#db-dependency-caution)
 - [Shared Core Dependency (`krx-quant-core`)](#shared-core-dependency-krx-quant-core)
+- [Directory Structure](#directory-structure)
+- [Setup & Usage](#setup--usage)
 <!-- /toc -->
 
 ## Architecture (Primary Live Path: `scalp-pair-detect --live`)
@@ -123,3 +125,61 @@ Market-specific rules and order guards are **not duplicated in this repo**—the
 **Account-specific state (held-stock blocklist via env var `SCALP_HELD_STOCK_CODES`, rejected by the order client if empty) and HTTP order transport (`KiwoomOrderClient`) remain here**—`OrderGuardConfig`/`OrderIntent` subclass core classes to populate held-stock blocks and ticker names.
 When bumping the core version, update the tag, run `uv lock`, and run the full test suite (including `tests/test_kiwoom_order.py`).
 Cost constants (`COST_*`) are fixed assumptions per script, and date-specific transaction tax schedules live in `krx_quant_core.costs`.
+
+## Directory Structure
+
+```text
+scalp-it/
+├── src/scalp_it/
+│   ├── realtime/        # Live path: WS collection, storage, PairDetector, RiskGuard, OrderExecutor, alerts, shadows
+│   ├── adapters/        # External boundaries: Kiwoom REST/orders (held-stock block), DB, OpenDART, news SQLite
+│   ├── intraday/ dart/ theme/   # Minute-bar, disclosure, theme ingestion and storage
+│   ├── universe.py regular_session.py market_regime.py   # Universe, regular-session reference price, regime gate
+│   ├── cli_*.py         # CLI entry points (pyproject [project.scripts])
+│   └── features/ model/ validate/ report/ score/ closebet/ news/   # Legacy research paths (not called by cron)
+├── scripts/             # Cron launchers (pair_detect_daily.sh, preopen_check.sh) and research scripts — scripts/README.md
+├── deploy/              # crontab.simnode (canonical cron), research_run.sh (heavy research wrapper)
+├── research/runs/       # Pre-registration locks (PREREG/FINAL.lock) and ledgers (RUNS/TRIALS.jsonl) — written by code only
+├── docs/                # Verdict log, checklist, runbook, research docs, cron process graph
+├── tests/               # Unit tests (run by CI on every push and PR)
+└── data/                # Logs, caches, SQLite (not tracked in git)
+```
+
+For inter-module call graphs and data flow, see [ARCHITECTURE.md](../ARCHITECTURE.md) (Korean).
+
+## Setup & Usage
+
+For prerequisites and installation, start with the [README](../README.en.md#setup--usage).
+
+- **Optional environment variables**: `KIWOOM_APP_KEY_2` / `KIWOOM_APP_SECRET_2` (second WS session doubling subscription capacity), `PAIR_ALERT_DISCORD_WEBHOOK` (alerts), `SCALP_QUOTE_EVENTS=0` (disable orderbook event collection). Full table in [ARCHITECTURE.md §5.4](../ARCHITECTURE.md#54-환경변수) (Korean).
+
+**Intraday real-time** — The commands below hit the live API and write to the live DB. Since cron already runs them, only run manually when avoiding duplicate App key sessions.
+
+```bash
+uv run --extra pg scalp-pair-detect --live --live-order --duration 09:00-15:20   # Pair detector (dry-run without --confirm-real)
+uv run scalp-tick-collect --auto 45 --duration 08:50-15:40                        # Tick & orderbook collector daemon (0B/0D)
+uv run scalp-tick-health --minutes 20                                             # Collection health check (read-only)
+```
+
+The detector example above uses parser defaults. Production behavior is governed by ~60 flags in [`scripts/pair_detect_daily.sh`](../scripts/pair_detect_daily.sh) called by cron. Key parameters:
+
+| Parameter | Production | Parser default | Meaning |
+|---|---|---|---|
+| `--confirm-real` | None | None | Without it, 0 order POSTs (dry-run). Resumption only after passing [PROMOTION_CHECKLIST](PROMOTION_CHECKLIST.md) and approval |
+| `--universe-size` | 12 | 45 | Watched tickers selected by prior-day turnover; intraday scans add more |
+| `--stop-loss` / `--disaster-line` / `--hold` | −0.5% / −2% / 180s | By mode | Stop-loss, disaster line, max hold |
+| `--max-consecutive-losses` | 2 | 3 | Consecutive loss kill switch; pinned to 2 by tests |
+| `--daily-loss-limit` | 50,000 KRW | 50,000 KRW | Daily loss limit |
+| `--position-notional` | 10M KRW | 100K KRW | Virtual position size (for PnL aggregation) |
+| `--cost-rate` | 0.0064 | 0.0064 | Round-trip cost & slippage deducted from dry-run PnL |
+
+Full weekday cron timeline is in [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-평일-크론-타임라인) (Korean); canonical source is [`deploy/crontab.simnode`](../deploy/crontab.simnode).
+
+**Batch & verification**
+
+```bash
+uv run scalp-theme-snapshot --sleep 0.3                      # Today's Kiwoom theme membership snapshot
+uv run scalp-intraday --codes 005930 --pages 5               # Minute-bar collection
+uv run --extra pg python scripts/tick_sanity.py --date today # Tick sanity check
+python3 scripts/pair_daily_summary.py                        # Daily pair dry-run performance summary
+```

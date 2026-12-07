@@ -7,6 +7,8 @@
 - [운영 (cron, 평일)](#운영-cron-평일)
 - [DB 의존성 (주의)](#db-의존성-주의)
 - [공통 코어 의존성 (krx-quant-core)](#공통-코어-의존성-krx-quant-core)
+- [디렉터리 구조](#디렉터리-구조)
+- [실행과 환경 설정](#실행과-환경-설정)
 <!-- /toc -->
 
 ## 아키텍처 (실전 주경로: `scalp-pair-detect --live`)
@@ -137,3 +139,61 @@ flowchart TD
 `OrderGuardConfig`/`OrderIntent` 는 코어 클래스를 서브클래스해 보유 종목 차단·종목명을 채운다.
 코어를 올릴 때는 태그를 바꾸고 `uv lock` 후 전체 테스트(`tests/test_kiwoom_order.py` 포함)를 돌린다.
 비용 상수(`COST_*`)는 각 스크립트의 고정 가정값이고, 일자별 거래세 스케줄은 `krx_quant_core.costs` 에 있다.
+
+## 디렉터리 구조
+
+```text
+scalp-it/
+├── src/scalp_it/
+│   ├── realtime/        # 라이브 경로: WS 수집·저장·PairDetector·RiskGuard·주문 실행기·알림·그림자
+│   ├── adapters/        # 외부 경계: 키움 REST·주문(보유 종목 차단), DB, OpenDART, 뉴스 SQLite
+│   ├── intraday/ dart/ theme/   # 분봉·공시·테마 수집과 저장
+│   ├── universe.py regular_session.py market_regime.py   # 유니버스·정규장 기준가·국면 게이트
+│   ├── cli_*.py         # 명령 진입점 (pyproject [project.scripts])
+│   └── features/ model/ validate/ report/ score/ closebet/ news/   # 구 연구 경로(크론 미사용)
+├── scripts/             # 크론 런처(pair_detect_daily.sh, preopen_check.sh)와 연구 스크립트 — scripts/README.md
+├── deploy/              # crontab.simnode(크론 정본), research_run.sh(무거운 연구 래퍼)
+├── research/runs/       # 사전등록 잠금(PREREG/FINAL.lock)과 원장(RUNS/TRIALS.jsonl) — 코드만 씁니다
+├── docs/                # 판정 기록·체크리스트·런북·연구 문서·크론 프로세스 그래프
+├── tests/               # 단위 테스트 (CI가 push·PR마다 실행)
+└── data/                # 로그·캐시·SQLite (git 추적 안 함)
+```
+
+모듈 간 호출 그래프와 데이터 흐름은 [ARCHITECTURE.md](../ARCHITECTURE.md)에 있습니다.
+
+## 실행과 환경 설정
+
+기본 준비 사항과 설치는 [README](../README.md#실행과-환경-설정)를 먼저 봅니다.
+
+- **선택 환경변수**: `KIWOOM_APP_KEY_2`/`KIWOOM_APP_SECRET_2`(두 번째 WS 세션으로 구독 정원 2배), `PAIR_ALERT_DISCORD_WEBHOOK`(알림), `SCALP_QUOTE_EVENTS=0`(호가 이벤트 수집 끔). 전체 표는 [ARCHITECTURE.md §5.4](../ARCHITECTURE.md#54-환경변수)에 있습니다.
+
+**장중 실시간** — 아래 명령은 실 API를 호출하고 라이브 DB에 씁니다. cron이 이미 실행하므로 수동 실행은 App key 세션 충돌이 없을 때만 사용합니다.
+
+```bash
+uv run --extra pg scalp-pair-detect --live --live-order --duration 09:00-15:20   # 짝꿍 감지기 (--confirm-real 없으면 dry-run)
+uv run scalp-tick-collect --auto 45 --duration 08:50-15:40                        # 틱·호가 수집 데몬 (0B/0D)
+uv run scalp-tick-health --minutes 20                                             # 수집 헬스체크 (읽기 전용)
+```
+
+위 감지기 예시는 파서 기본값으로 돕니다. 운영 동작은 크론이 부르는 [`scripts/pair_detect_daily.sh`](../scripts/pair_detect_daily.sh)의 플래그 약 60개가 정합니다. 자주 보는 값은 다음과 같습니다.
+
+| 파라미터 | 운영값 | 파서 기본값 | 뜻 |
+|---|---|---|---|
+| `--confirm-real` | 없음 | 없음 | 없으면 주문 POST 0건(dry-run). 재개는 [PROMOTION_CHECKLIST](PROMOTION_CHECKLIST.md) 통과와 승인 뒤에만 |
+| `--universe-size` | 12 | 45 | 전일 거래대금 순위로 고르는 감시 종목 수. 장중 스캔으로 더 붙습니다 |
+| `--stop-loss` / `--disaster-line` / `--hold` | −0.5% / −2% / 180초 | 모드별 | 손절·재난선·최대 보유 |
+| `--max-consecutive-losses` | 2 | 3 | 연속 손절 킬. 테스트가 2로 고정합니다 |
+| `--daily-loss-limit` | 50,000원 | 50,000원 | 일일 손실한도 |
+| `--position-notional` | 1천만 원 | 10만 원 | 가상 포지션 크기(손익 집계용) |
+| `--cost-rate` | 0.0064 | 0.0064 | dry-run 손익에서 빼는 왕복 비용·슬리피지 |
+
+크론 전체 시각표는 [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-평일-크론-타임라인), 정본은 [`deploy/crontab.simnode`](../deploy/crontab.simnode)입니다.
+
+**배치 · 검증**
+
+```bash
+uv run scalp-theme-snapshot --sleep 0.3                      # 키움 테마 소속 오늘 스냅샷
+uv run scalp-intraday --codes 005930 --pages 5               # 분봉 수집
+uv run --extra pg python scripts/tick_sanity.py --date today # 틱 sanity 확인
+python3 scripts/pair_daily_summary.py                        # 짝꿍 dry-run 일일 성과 집계
+```
