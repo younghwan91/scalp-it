@@ -170,7 +170,7 @@ wheels = [
 
 [[package]]
 name = "krx-quant-core"
-version = "0.9.0"
+version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "kiwoom-client" },
@@ -178,9 +178,9 @@ dependencies = [
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pandas" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/71/d9/f79d716345f447cdb3c03f93e6ebb1b06f1c3afb20b0b1289f98015afb64/krx_quant_core-0.9.0.tar.gz", hash = "sha256:f0a5f6d98194a49e09ce63773c87c0da0d8d224a004e6b812a1b0448536a4234", size = 405628, upload-time = "2026-11-21T06:17:18.513Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ca/77/b5dd640efbd2b62f247a65b90662f7ac57be371d31d51a3e5cb573f5b5ee/krx_quant_core-0.10.0.tar.gz", hash = "sha256:e4dbb092700ff0ec6003243d790c159006025f5c3a38f8de7b19f9451ee36ed5", size = 564381, upload-time = "2026-12-07T16:03:08.58Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c0/31/501d1b0c7fcc8691fac1b3f39477b7c8105d968874a229a0ca29dac2457c/krx_quant_core-0.9.0-py3-none-any.whl", hash = "sha256:fac3d06af0c6108de5822798daa2fe45e31e2c989d731df50dd803f89739a900", size = 312167, upload-time = "2026-11-21T06:17:16.794Z" },
+    { url = "https://files.pythonhosted.org/packages/79/79/d09d6462c804b35ed5037b4394931a62988a131ff2a70fba57d12e3b7cd0/krx_quant_core-0.10.0-py3-none-any.whl", hash = "sha256:f0979b8dd4c11ffe0d3453fbb79dc61468dada2a2498a531fe7c4cdccad2be3b", size = 400584, upload-time = "2026-12-07T16:03:07.059Z" },
 ]
 
 [package.optional-dependencies]
@@ -991,7 +991,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "kiwoom-client", specifier = ">=0.4.0" },
     { name = "krx-news-client", specifier = ">=0.4.0" },
-    { name = "krx-quant-core", extras = ["db"], specifier = "==0.9.0" },
+    { name = "krx-quant-core", extras = ["db"], specifier = "==0.10.0" },
     { name = "numba", marker = "extra == 'features'", specifier = ">=0.60" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "openpyxl", specifier = ">=3.1" },
