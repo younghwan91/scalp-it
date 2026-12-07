@@ -97,7 +97,9 @@ fi
 # 판단은 사람 몫이라 WARN 만 낸다(FAIL 없음). __version__ 속성은 코어에서 갱신이 안 돼
 # 낡았으므로 설치 메타데이터를 읽는다. 기대값은 핀에서 읽는다 — 0.5.x 로 박아 뒀더니
 # 핀이 0.6.2 로 오른 뒤 매일 거짓 WARN 이 났다(2026-10-08 발견).
-KQC_PIN="$(grep -oE '"krx-quant-core==[0-9.]+' pyproject.toml | head -1 | cut -d= -f3)"
+# 핀에 extras 가 붙어도(`krx-quant-core[db]==`) 읽는다 — 9eac551 에서 [db] 가 붙은 뒤 이 줄이 빈 값을 내
+# 매일 '핀 못 읽음' WARN 만 나고 버전 대조가 꺼져 있었다(2026-12-08 발견). tests/test_preopen_core_pin.py 가 지킨다.
+KQC_PIN="$(grep -oE '"krx-quant-core(\[[^]]*\])?==[0-9.]+' pyproject.toml | head -1 | sed 's/.*==//')"
 KQC_VER="$("$UV" run --extra pg python -c 'import importlib.metadata as m; print(m.version("krx-quant-core"))' 2>/dev/null | tail -1)"
 if [ -n "$KQC_PIN" ] && [ "$KQC_VER" = "$KQC_PIN" ]; then
   ok "krx-quant-core $KQC_VER (핀 일치)"
