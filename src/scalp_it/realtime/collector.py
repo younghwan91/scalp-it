@@ -35,6 +35,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
@@ -72,6 +73,8 @@ FINAL_FLUSH_TIMEOUT_S = 60.0
 _FLUSH_STALL_WARN_INTERVALS = 3
 #: 제어 프레임(SYSTEM 등) 로그 한 줄의 최대 길이.
 _CONTROL_LOG_MAXLEN = 300
+#: 커넥션별 응답 대기(장중 REG·REMOVE) 상한 — 응답이 유실돼도 대기열이 끝없이 자라지 않게 한다.
+_PENDING_REPLY_MAXLEN = 64
 
 # --------------------------------------------------------------- FID 매핑(표준값)
 
@@ -625,12 +628,14 @@ class KiwoomRealtimeCollector:
         # 장중 구독 추가(만쥬 §6)용 — grp_no → (소켓, 그 커넥션의 종목 목록).
         self._live_ws: dict[str, tuple[Any, list[str]]] = {}
         self.added_codes: list[str] = []      # 장중에 붙인 종목(집계·복기용)
-        self.rejected_codes: list[str] = []   # 자리가 없어 못 붙인 종목
+        self.rejected_codes: list[str] = []   # 못 붙인 종목(자리 없음·전송 실패·키움 REG 거절)
         self.removed_codes: list[str] = []    # 자리를 비우려 내린 종목
-        # 장중 REG·REMOVE 에 키움이 return_code≠0 으로 답한 횟수. 응답에 종목 목록이 없어 어느 배치의
-        # 응답인지 확실히 짝지을 수 없으므로 have·added_codes 는 되돌리지 않는다 — 로그와 이 카운터로만 드러낸다.
+        # 장중 REG·REMOVE 에 키움이 return_code≠0 으로 답한 횟수(짝 없는 응답 포함).
         self.reg_rejections = 0
-        self._last_add: dict[str, list[str]] = {}   # grp_no → 직전 장중 REG 배치(거절 로그의 단서)
+        # grp_no → 응답을 기다리는 장중 (trnm, 배치) FIFO. 키움 응답엔 종목 목록·grp_no 가 없지만 요청마다
+        # 하나씩 순서대로 온다(실서버 스모크: docs/research/kiwoom-ws-reg-reply-smoke-2026-12-08.md).
+        # 그래서 같은 trnm 의 가장 오래된 대기 항목과 짝짓는다. 거절된 REG 배치는 have·added_codes 에서 되돌린다.
+        self._pending_replies: dict[str, deque[tuple[str, list[str]]]] = {}
         # 장중 add_codes·remove_codes 직렬화(audit A-11). 대장스캔·수집채움·돌발재료 태스크가 따로
         # 부르는데, 빈자리 계산과 have 반영 사이에 `await ws.send` 가 있어 둘이 같은 빈자리를 보고
         # 둘 다 REG 하면 등록 한도를 넘는다. 정원은 App key(이 인스턴스)마다라 락도 인스턴스마다 둔다.
@@ -713,6 +718,7 @@ class KiwoomRealtimeCollector:
                     backoff = _INITIAL_BACKOFF_S  # 성공적으로 붙었으면 백오프 리셋
                     # 장중 추가(만쥬 §6)를 보내려면 살아 있는 소켓이 필요하다.
                     self._live_ws[grp_no] = (ws, codes)
+                    self._pending_replies[grp_no] = deque(maxlen=_PENDING_REPLY_MAXLEN)
                     await self._listen(ws)
                     # 서버의 정상 close(1000·1001)는 `async for` 를 예외 없이 끝낸다. 예전엔 여기서 곧장
                     # 루프 맨 위로 돌아가 로그·백오프·재연결 집계 없이 즉시 재접속했다 — 같은 키로 밀려난
@@ -729,7 +735,8 @@ class KiwoomRealtimeCollector:
                 # 죽은 소켓을 남기면 백오프 동안 장중 추가가 거기로 send 한다(A-15). 비우면 add_codes 가
                 # "소켓 미연결"로 거절·기록한다. 종목 목록(codes)은 이 루프가 들고 있어 재REG 에 그대로 쓴다.
                 self._live_ws.pop(grp_no, None)
-                self._last_add.pop(grp_no, None)
+                # 끊긴 소켓에 보낸 요청의 응답은 오지 않는다 — 남겨 두면 새 소켓의 응답과 어긋나게 짝지어진다.
+                self._pending_replies.pop(grp_no, None)
                 self.reconnects += 1
                 self._log(f"[conn{grp_no}] 끊김: {exc} — {backoff:.0f}s 후 재연결·재REG")
                 await self._sleep_or_stop(backoff)
@@ -796,17 +803,21 @@ class KiwoomRealtimeCollector:
             self.rejected_codes.extend(rejected)
         if not ok:
             return [], rejected
+        # 응답 대기 등록과 반영을 send 앞에 둔다 — send 가 양보하는 사이 응답이 먼저 처리돼도
+        # 되돌릴 대상(have·added_codes)이 이미 있어야 거절이 반영된다.
+        entry = self._push_pending(grp_no, "REG", ok)
+        have.extend(ok)
+        self.added_codes.extend(ok)
         try:
             await ws.send(json.dumps(
                 build_reg_message(ok, self._types, grp_no, refresh="1")))
         except Exception as exc:  # noqa: BLE001 — 추가 실패로 수집을 죽이지 않는다
             # 못 붙인 것도 거절이다 — 기록하지 않으면 커버리지 거절 집계에서 빠진다(A-15).
+            self._drop_pending(grp_no, entry)
+            self._revert_added(have, ok)
             self._log(f"[conn{grp_no}] 장중 REG 추가 실패 — 거절 {len(ok)}종목: {exc}")
             self.rejected_codes.extend(ok)
             return [], [*rejected, *ok]
-        have.extend(ok)
-        self.added_codes.extend(ok)
-        self._last_add[grp_no] = list(ok)
         self._log(f"[conn{grp_no}] 장중 구독 추가 {len(ok)}종목: {', '.join(ok)}")
         return ok, rejected
 
@@ -824,9 +835,11 @@ class KiwoomRealtimeCollector:
         drop = [c for c in codes if c in have]
         if not drop:
             return []
+        entry = self._push_pending(grp_no, "REMOVE", drop)
         try:
             await ws.send(json.dumps(build_remove_message(drop, self._types, grp_no)))
         except Exception as exc:  # noqa: BLE001 — 해제 실패로 수집을 죽이지 않는다
+            self._drop_pending(grp_no, entry)
             self._log(f"[conn{grp_no}] 장중 REMOVE 실패: {exc}")
             return []
         for c in drop:
@@ -834,6 +847,43 @@ class KiwoomRealtimeCollector:
         self.removed_codes.extend(drop)
         self._log(f"[conn{grp_no}] 장중 구독 해제 {len(drop)}종목: {', '.join(drop)}")
         return drop
+
+    def _push_pending(self, grp_no: str, trnm: str, batch: Sequence[str]) -> tuple[str, list[str]]:
+        """장중 REG·REMOVE 를 보내기 직전에 응답 대기열에 올린다(핸드셰이크 REG 는 올리지 않는다)."""
+        q = self._pending_replies.setdefault(grp_no, deque(maxlen=_PENDING_REPLY_MAXLEN))
+        if len(q) == q.maxlen:
+            self._log(f"[경보][conn{grp_no}] 응답 대기 {q.maxlen}건 초과 — 가장 오래된 {q[0][0]} 대기를 버린다")
+        entry = (trnm, list(batch))
+        q.append(entry)
+        return entry
+
+    def _drop_pending(self, grp_no: str, entry: tuple[str, list[str]]) -> None:
+        """보내지 못한 요청의 대기 항목을 지운다 — 응답이 오지 않으므로 남기면 다음 응답과 어긋난다."""
+        q = self._pending_replies.get(grp_no)
+        if q is not None:
+            with contextlib.suppress(ValueError):
+                q.remove(entry)
+
+    def _pop_pending(self, grp_no: str | None, trnm: str) -> tuple[str, list[str]] | None:
+        """같은 trnm 의 가장 오래된 대기 항목을 꺼낸다. 없으면 None(짝 없는 응답)."""
+        q = self._pending_replies.get(grp_no) if grp_no is not None else None
+        if not q:
+            return None
+        for i, entry in enumerate(q):
+            if entry[0] == trnm:
+                del q[i]
+                return entry
+        return None
+
+    def _revert_added(self, have: list[str], batch: Sequence[str]) -> None:
+        """장중 추가 배치를 have·added_codes 에서 되돌린다(added_codes 는 마지막 출현 하나씩)."""
+        for c in batch:
+            if c in have:
+                have.remove(c)
+            for i in range(len(self.added_codes) - 1, -1, -1):
+                if self.added_codes[i] == c:
+                    del self.added_codes[i]
+                    break
 
     @staticmethod
     async def _recv_reply(ws, *, timeout: float = HANDSHAKE_REPLY_TIMEOUT_S) -> dict:
@@ -923,9 +973,13 @@ class KiwoomRealtimeCollector:
         """REAL 이 아닌 프레임 — 조용히 버리지 않고 의미 있는 것만 남긴다(A-03·A-04).
 
         - ``SYSTEM``: 키움 세션 통지(R10001 "동일 App key 접속, 기존 세션 종료" 등). 곧 끊김이 뒤따르므로 원인을 남긴다.
-        - ``return_code`` ≠ 0 인 응답(장중 REG·REMOVE 거절 등): 경보 로그 + :attr:`reg_rejections`.
-          응답에 종목 목록이 없어 어느 배치의 거절인지 확실히 짝지을 수 없으므로 구독 목록은 되돌리지 않고,
-          직전 장중 추가 배치를 단서로만 찍는다.
+        - 장중 ``REG``·``REMOVE`` 응답: 그 소켓 grp 의 대기열에서 같은 trnm 의 가장 오래된 배치와 짝짓는다
+          (응답엔 종목 목록이 없지만 요청마다 하나씩 순서대로 온다 — 실서버 스모크
+          ``docs/research/kiwoom-ws-reg-reply-smoke-2026-12-08.md``). ``return_code`` ≠ 0 이면 경보 로그 +
+          :attr:`reg_rejections`, REG 면 그 배치를 ``have``·``added_codes`` 에서 되돌리고 ``rejected_codes`` 에 넣는다.
+          REMOVE 거절은 되돌리지 않는다(다시 붙이지 않는다). 짝 없는 응답은 로그만 남기고 아무것도 바꾸지 않는다.
+        - 주의: 키움은 없는 종목·형식이 틀린 종목도 ``return_code=0`` 으로 받는다. 잘못된 구독은 거절이 아니라
+          REAL 프레임이 오지 않는 것으로 드러난다 — 여기서 잡는 것은 type 수준·서버 거절뿐이다.
         """
         if not isinstance(msg, dict):
             return
@@ -935,18 +989,30 @@ class KiwoomRealtimeCollector:
             self._log(f"[SYSTEM] {text[:_CONTROL_LOG_MAXLEN]}")
             return
         rc = str(msg.get("return_code", "0")).strip()
-        if rc in ("0", ""):
-            return
+        ok = rc in ("0", "")
         grp_no = next((g for g, (w, _c) in self._live_ws.items() if w is ws), None)
-        hint = ""
-        if trnm == "REG":
-            last = self._last_add.get(grp_no) if grp_no is not None else None
-            if last:
-                hint += f" · 직전 장중 추가: {', '.join(last[:10])}"
-            hint += " — 구독 목록은 낙관적으로 반영된 그대로다"
-        if trnm in ("REG", "REMOVE"):
+        if trnm not in ("REG", "REMOVE"):
+            if not ok:
+                self._log(f"[경보][conn{grp_no}] {trnm} 거절 rc={rc} {msg.get('return_msg', '')!s}")
+            return
+        entry = self._pop_pending(grp_no, trnm)
+        if not ok:
             self.reg_rejections += 1
-        self._log(f"[경보][conn{grp_no}] {trnm} 거절 rc={rc} {msg.get('return_msg', '')!s}{hint}")
+        if entry is None:
+            level = "[경보]" if not ok else ""
+            self._log(f"{level}[conn{grp_no}] 짝 없는 {trnm} 응답 rc={rc} "
+                      f"{msg.get('return_msg', '')!s} — 구독 목록은 바꾸지 않는다")
+            return
+        if ok:
+            return
+        batch = entry[1]
+        if trnm == "REG" and grp_no is not None:
+            self._revert_added(self._live_ws[grp_no][1], batch)
+            self.rejected_codes.extend(batch)
+            tail = f" — 배치 {len(batch)}종목 되돌림: {', '.join(batch[:10])}"
+        else:
+            tail = f" — 배치 {len(batch)}종목({', '.join(batch[:10])})은 구독 목록에서 이미 뺐다"
+        self._log(f"[경보][conn{grp_no}] {trnm} 거절 rc={rc} {msg.get('return_msg', '')!s}{tail}")
 
     def _dump_vi_raw(self, msg: dict) -> None:
         """REAL 프레임의 1h 아이템을 원문 그대로 로그에 남긴다(상한 VI_RAW_DUMP_LIMIT)."""

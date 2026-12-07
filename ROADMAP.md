@@ -174,3 +174,4 @@ D2~D8을 지우기 전에, 그 함수가 잠긴 사전등록(`docs/research/manj
 A-04 나머지를 고치려면 키움 장중 REG 응답이 어느 배치에 대한 것인지(응답 필드·순서) 실서버에서 확인해야 한다.
 장중에는 같은 App key로 손으로 붙지 않으므로(라이브 소켓이 밀려난다) 장외 시간에 별도 키나 모의서버로 하는 스모크 일정과
 방식을 정해 주어야 한다. 이슈: [#28](https://github.com/younghwan91/scalp-it/issues/28)
+- 스모크 완료(2026-12-08 장외): [docs/research/kiwoom-ws-reg-reply-smoke-2026-12-08.md](docs/research/kiwoom-ws-reg-reply-smoke-2026-12-08.md) — 응답은 요청 순서대로 하나씩, 없는 종목도 rc 0.
