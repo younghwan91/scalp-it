@@ -912,7 +912,7 @@ def test_system_frame_is_logged():
 
 
 def test_intraday_reg_rejection_is_logged_and_counted():
-    """장중 REG 응답의 return_code≠0 을 버리지 않는다. 응답만으로 배치를 짝지을 수 없어 구독 목록은 그대로."""
+    """장중 REG 응답의 return_code≠0 을 버리지 않는다. 짝 없는 응답은 세기만 하고 구독 목록은 그대로."""
     import asyncio
 
     logs: list[str] = []
@@ -925,13 +925,209 @@ def test_intraday_reg_rejection_is_logged_and_counted():
     c._handle_raw(ws, json.dumps({"trnm": "REG", "return_code": 0, "return_msg": ""}))
     assert c.reg_rejections == 0
 
+    # 대기 배치가 이미 짝지어졌으므로 이 거절은 짝이 없다 — 세고 경보만, 목록은 그대로.
     c._handle_raw(ws, json.dumps({"trnm": "REG", "return_code": 1, "return_msg": "등록 한도 초과"}))
     assert c.reg_rejections == 1
-    alert = [m for m in logs if "거절 rc=1" in m]
-    assert alert and "000002" in alert[0] and "등록 한도 초과" in alert[0]
+    alert = [m for m in logs if "짝 없는" in m and "rc=1" in m]
+    assert alert and "등록 한도 초과" in alert[0]
+    assert c._live_ws["1"][1] == ["000001", "000002"]
 
     c._handle_raw(ws, json.dumps({"trnm": "REMOVE", "return_code": "105", "return_msg": "x"}))
     assert c.reg_rejections == 2
+
+
+# ----- 장중 REG·REMOVE 응답 짝짓기 (issue #28, A-04 나머지) -----------------------------
+# 실서버 스모크(docs/research/kiwoom-ws-reg-reply-smoke-2026-12-08.md): 응답은
+# {"trnm","return_code","return_msg"} 뿐이고 요청마다 하나씩 순서대로 온다.
+
+_REJECT_305005 = {
+    "trnm": "REG", "return_code": 305005,
+    "return_msg": "사용하지 않은 실시간 타입이 포함되어 있어서 실시간 등록에 실패했습니다. "
+                  "(사용하지 않는 실시간 타입=ZZ)",
+}
+
+
+def _reply_collector(have):
+    logs: list[str] = []
+    c = KiwoomRealtimeCollector("tok", list(have), store=False, log=logs.append)
+    ws = _FakeWS([], [], c)
+    c._live_ws["1"] = (ws, list(have))
+    return c, ws, logs
+
+
+def test_rejected_reg_reply_reverts_that_batch():
+    import asyncio
+
+    c, ws, logs = _reply_collector(["000001"])
+    ok, _ = asyncio.run(c.add_codes(["000002", "000003"]))
+    assert ok == ["000002", "000003"]
+    assert c.added_codes == ["000002", "000003"]
+
+    c._handle_raw(ws, json.dumps(_REJECT_305005, ensure_ascii=False))
+    assert c._live_ws["1"][1] == ["000001"]
+    assert c.subscribed_codes == ["000001"]
+    assert c.added_codes == []
+    assert c.rejected_codes == ["000002", "000003"]
+    assert c.reg_rejections == 1
+    assert not c._pending_replies["1"]
+    alert = [m for m in logs if "rc=305005" in m]
+    assert alert and "000002" in alert[0] and "000003" in alert[0] and "되돌림" in alert[0]
+
+
+def test_accepted_reg_reply_pops_pending_and_keeps_batch():
+    import asyncio
+
+    c, ws, _logs = _reply_collector(["000001"])
+    asyncio.run(c.add_codes(["000002"]))
+    assert list(c._pending_replies["1"]) == [("REG", ["000002"])]
+
+    c._handle_raw(ws, json.dumps({"trnm": "REG", "return_code": 0, "return_msg": ""}))
+    assert not c._pending_replies["1"]
+    assert c._live_ws["1"][1] == ["000001", "000002"]
+    assert c.added_codes == ["000002"]
+    assert c.rejected_codes == [] and c.reg_rejections == 0
+
+
+def test_replies_are_matched_in_order_only_second_batch_reverted():
+    import asyncio
+
+    c, ws, _logs = _reply_collector(["000001"])
+
+    async def _two():
+        await c.add_codes(["000002"])
+        await c.add_codes(["000003", "000004"])
+
+    asyncio.run(_two())
+    assert [b for _t, b in c._pending_replies["1"]] == [["000002"], ["000003", "000004"]]
+
+    c._handle_raw(ws, json.dumps({"trnm": "REG", "return_code": 0, "return_msg": ""}))
+    c._handle_raw(ws, json.dumps(_REJECT_305005, ensure_ascii=False))
+    assert c._live_ws["1"][1] == ["000001", "000002"]
+    assert c.added_codes == ["000002"]
+    assert c.rejected_codes == ["000003", "000004"]
+    assert c.reg_rejections == 1
+    assert not c._pending_replies["1"]
+
+
+def test_unmatched_reply_changes_nothing():
+    c, ws, logs = _reply_collector(["000001"])
+    c.added_codes.append("000001")
+
+    c._handle_raw(ws, json.dumps(_REJECT_305005, ensure_ascii=False))
+    c._handle_raw(ws, json.dumps({"trnm": "REG", "return_code": 0, "return_msg": ""}))
+    assert c._live_ws["1"][1] == ["000001"]
+    assert c.added_codes == ["000001"]
+    assert c.rejected_codes == []
+    assert c.reg_rejections == 1   # 거절 응답 자체는 센다
+    assert sum("짝 없는" in m for m in logs) == 2
+
+
+def test_remove_rejection_does_not_readd():
+    import asyncio
+
+    c, ws, logs = _reply_collector(["000001", "000002"])
+    dropped = asyncio.run(c.remove_codes(["000002"]))
+    assert dropped == ["000002"]
+    assert list(c._pending_replies["1"]) == [("REMOVE", ["000002"])]
+
+    c._handle_raw(ws, json.dumps({"trnm": "REMOVE", "return_code": 1, "return_msg": "x"}))
+    assert c._live_ws["1"][1] == ["000001"]
+    assert c.removed_codes == ["000002"]
+    assert c.rejected_codes == []
+    assert c.reg_rejections == 1
+    assert not c._pending_replies["1"]
+    assert any("REMOVE 거절" in m and "000002" in m for m in logs)
+
+
+def test_reg_reply_pairs_with_reg_even_after_a_remove():
+    """REG·REMOVE 가 섞여 대기 중이면 같은 trnm 의 가장 오래된 것과 짝짓는다."""
+    import asyncio
+
+    c, ws, _logs = _reply_collector(["000001"])
+
+    async def _mixed():
+        await c.remove_codes(["000001"])
+        await c.add_codes(["000002"])
+
+    asyncio.run(_mixed())
+    c._handle_raw(ws, json.dumps(_REJECT_305005, ensure_ascii=False))
+    assert c._live_ws["1"][1] == []
+    assert c.rejected_codes == ["000002"]
+    assert list(c._pending_replies["1"]) == [("REMOVE", ["000001"])]
+
+
+def test_failed_send_leaves_no_pending_reply():
+    import asyncio
+
+    class _BrokenWS(_FakeWS):
+        async def send(self, data):
+            raise ConnectionError("socket closed")
+
+    c = KiwoomRealtimeCollector("tok", ["000001"], store=False, log=lambda m: None)
+    ws = _BrokenWS([], [], c)
+    c._live_ws["1"] = (ws, ["000001"])
+    asyncio.run(c.add_codes(["000002"]))
+    asyncio.run(c.remove_codes(["000001"]))
+    assert not c._pending_replies["1"]
+    assert c.added_codes == []
+    assert c._live_ws["1"][1] == ["000001"]
+
+
+def test_pending_replies_are_bounded():
+    c, _ws, logs = _reply_collector([])
+    for i in range(70):
+        c._push_pending("1", "REG", [f"{i:06d}"])
+    q = c._pending_replies["1"]
+    assert q.maxlen == 64 and len(q) == 64
+    assert q[0] == ("REG", ["000006"])   # 가장 오래된 6건이 밀려났다
+    assert any("응답 대기" in m and "초과" in m for m in logs)
+
+
+def test_reconnect_clears_pending_replies():
+    import asyncio
+
+    async def _run():
+        collector = KiwoomRealtimeCollector("tok", ["005930"], store=False, trade_date=TDAY,
+                                            flush_interval=0.2, log=lambda m: None)
+        orig_sleep = collector._sleep_or_stop
+
+        async def fast_sleep(seconds):
+            await orig_sleep(min(seconds, 0.05))
+
+        collector._sleep_or_stop = fast_sleep
+        handshake = [json.dumps({"trnm": "LOGIN", "return_code": 0}),
+                     json.dumps({"trnm": "REG", "return_code": 0})]
+        first = _ClosingWS(handshake, [], collector)
+        second = _FakeWS(list(handshake), [], collector)
+        sockets = [first, second]
+        pending_at_reconnect = []
+        pending_before_close = []
+
+        async def fake_connect():
+            if sockets[0] is first:
+                return sockets.pop(0)
+            # 첫 소켓이 끊기기 전에 보낸 장중 REG 의 응답은 오지 않는다 — 대기열에 남아 있으면 안 된다.
+            pending_at_reconnect.append(dict(collector._pending_replies))
+            return sockets.pop(0)
+
+        orig_listen = collector._listen
+
+        async def listen_with_pending(ws):
+            if ws is first:
+                await collector.add_codes(["000660"])
+                pending_before_close.append(list(collector._pending_replies["1"]))
+            await orig_listen(ws)
+
+        collector._listen = listen_with_pending
+        collector._connect = fake_connect
+        await collector.run(duration=5.0)
+        assert not sockets
+        assert pending_before_close == [[("REG", ["000660"])]]
+        assert pending_at_reconnect == [{}]
+        # 새 소켓은 빈 대기열로 시작한다(핸드셰이크 REG 는 대기열에 올리지 않는다).
+        assert list(collector._pending_replies.get("1", [])) == []
+
+    asyncio.run(_run())
 
 
 def test_failed_intraday_send_is_recorded_as_rejected():
