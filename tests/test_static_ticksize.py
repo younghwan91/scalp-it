@@ -8,8 +8,6 @@
 
 from __future__ import annotations
 
-import decimal
-
 import pytest
 
 from scalp_it.ticksize import tick_size, ticks_in
@@ -56,8 +54,13 @@ def test_tick_size_negative_infinity_falls_back_to_one_tick():
 
 
 def test_tick_size_nan_raises_like_the_canonical_table():
-    # nan 은 정본 함수로 보내지고 Decimal('nan') <= 0 비교가 InvalidOperation 을 낸다.
-    with pytest.raises(decimal.InvalidOperation):
+    # nan 은 정본 kiwoom_client.tick_size 로 보내진다. 예외 종류는 정본이 정한다
+    # (0.6.0 부터 ValueError, 그 전엔 decimal.InvalidOperation) — 여기서는 같은 것을 내는지만 본다.
+    from kiwoom_client.tick_size import tick_size as canonical_tick_size
+
+    with pytest.raises(Exception) as canonical:
+        canonical_tick_size(float("nan"))
+    with pytest.raises(canonical.type):
         tick_size(float("nan"))
 
 
