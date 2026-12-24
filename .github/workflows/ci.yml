@@ -5,6 +5,8 @@ name: CI
 # 그래서 push(main·develop)에서 도는 잡은 main 에서 늘 초록이어야 하고(test·typecheck),
 # 레포 전체로는 빨간 검사(lint·hygiene)는 pull_request 에서만 돌고 push 에선 skipped 다.
 # develop push 에서도 돌린다 — squash 머지로 합쳐진 결과가 깨졌는지 release PR 전에 안다.
+# uv sync 는 --locked 로 한다. 없으면 pyproject 만 고친 PR 이 초록으로 통과하고, 라이브의 첫 `uv run` 이
+# uv.lock 을 다시 써서 운영 체크아웃이 더러워진다(그다음 날부터 pull-all 이 조용히 건너뛴다).
 # 필수 상태 검사 이름(`test`, commit-identity.yml 의 `check-identity`)은 바꾸지 않는다.
 
 on:
@@ -14,6 +16,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # 라이브 체크아웃과 연구 venv 가 쓰는 버전. 고정하지 않으면 러너에 깔린 파이썬(2026-12 에 3.14)으로 돈다.
+  UV_PYTHON: "3.13"
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -30,7 +36,7 @@ jobs:
         with:
           enable-cache: true
       - name: Install
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Forward verdicts (no keys, read-only)
         run: uv run python scripts/forward_verdicts.py
       - name: Tests
@@ -66,7 +72,7 @@ jobs:
           fi
       - name: Install
         if: steps.changed.outputs.any == 'true'
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Ruff (changed files only)
         if: steps.changed.outputs.any == 'true'
         run: xargs -d '\n' uv run ruff check < "$RUNNER_TEMP/changed_py.txt"
@@ -82,7 +88,7 @@ jobs:
         with:
           enable-cache: true
       - name: Install
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Mypy (allowlist in pyproject [tool.mypy])
         run: uv run --with mypy==1.15.0 mypy
 
@@ -107,7 +113,7 @@ jobs:
         with:
           enable-cache: true
       - name: Install
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: PG write path
         env:
           SCALP_IT_TEST_PG_DSN: postgresql://postgres:ci@127.0.0.1:5432/postgres
