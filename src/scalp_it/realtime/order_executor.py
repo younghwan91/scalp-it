@@ -305,7 +305,8 @@ class OrderExecutor:
         # N-1/N-2/C-1: 매도는 **접수**까지만. 접수 성공이면 selling 으로 두고 계속 틱을
         # 먹여 체결을 확인한다. 차단·거부·예외면 filled 로 남아 다음 틱에 재시도.
         # 어느 쪽이든 done 이 아니다 — history 이동은 체결 확인 뒤에만.
-        self._sell(pos, ts, round(price), reason)
+        if self._clear_add(pos, ts, price, reason):
+            self._sell(pos, ts, round(price), reason)
         return False
 
     def _advance_selling(self, pos: LivePosition, ts: datetime, price: float) -> bool:
@@ -413,14 +414,7 @@ class OrderExecutor:
         if pos.add_pending_qty > 0:
             add_due = pos.add_deadline is not None and ts >= pos.add_deadline
             if self._check_add_fill(pos, price, force=add_due):
-                self._journal("buy", pos.code, pos.add_pending_qty, pos.add_price, ts, pos.add_ord_no)
-                pos.qty += pos.add_pending_qty
-                pos.pyramid_next += 1
-                self._notice(
-                    f"[주문] 불타기 체결 — {pos.name}({pos.code}) +{pos.add_pending_qty}주 "
-                    f"@ {pos.add_price:,} (누적 {pos.qty}주)"
-                )
-                self._reset_add(pos)
+                self._absorb_add(pos, ts)
                 return
             # 취소 실패면 다음 틱 재시도(포지션 유지, add_pending_qty 그대로)
             if (pos.add_deadline is not None and ts >= pos.add_deadline
@@ -482,6 +476,35 @@ class OrderExecutor:
             f"[주문] 불타기 발동 — {pos.name}({pos.code}) +{add_qty}주 @ {add_price:,} "
             f"(수익률 {ret*100:.1f}%, {pos.pyramid_next + 1}/{len(self._pyramid_arms)}단계)"
         )
+
+    def _absorb_add(self, pos: LivePosition, ts: datetime) -> None:
+        """체결이 확인된 추가매수를 포지션 수량에 더한다."""
+        self._journal("buy", pos.code, pos.add_pending_qty, pos.add_price, ts, pos.add_ord_no)
+        pos.qty += pos.add_pending_qty
+        pos.pyramid_next += 1
+        self._notice(
+            f"[주문] 불타기 체결 — {pos.name}({pos.code}) +{pos.add_pending_qty}주 "
+            f"@ {(pos.add_price or 0):,} (누적 {pos.qty}주)"
+        )
+        self._reset_add(pos)
+
+    def _clear_add(self, pos: LivePosition, ts: datetime, price: float, reason: str) -> bool:
+        """전량 청산 전에 미체결 추가매수를 정리한다. 매도를 내도 되면 True.
+
+        그대로 두고 팔면 포지션은 ``exited`` 로 끝나는데 매수 주문은 살아 있다 — 나중에 붙은
+        주식을 팔아 줄 주체가 없다. 먼저 체결을 보고(붙었으면 같이 판다), 아니면 취소한다.
+        취소가 거부되면 False — 포지션은 ``filled`` 로 남아 다음 틱에 같은 순서로 다시 돈다.
+        """
+        if pos.add_pending_qty <= 0:
+            return True
+        if self._check_add_fill(pos, price, force=True):
+            self._absorb_add(pos, ts)
+            return True
+        why = f"불타기취소({reason})"
+        if not self._try_cancel(pos, why, ord_no=pos.add_ord_no, qty=pos.add_pending_qty):
+            return False
+        self._settle_add_cancel(pos, ts, why)
+        return True
 
     @staticmethod
     def _reset_add(pos: LivePosition) -> None:
@@ -819,7 +842,7 @@ class OrderExecutor:
                         f"[주문][경보] 대장이탈 즉시청산 보류 — {pos.name}({pos.code}): "
                         f"청산가를 모른다(틱 없음) · 다음 틱에 즉시 청산"
                     )
-                else:
+                elif self._clear_add(pos, ts, pos.last_price, "대장이탈"):
                     self._sell(pos, ts, round(pos.last_price), "대장이탈")
             still.append(pos)
         self.positions = still

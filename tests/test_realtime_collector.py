@@ -1455,3 +1455,34 @@ def test_dual_key_concurrent_adds_respect_each_side_and_never_double_subscribe()
     assert rejected == ["300001", "300002"]   # 셋째 태스크 때는 A·B 모두 찼다
     assert _replay(ws_a.sent, ["000001", "000002", "000003"]) == have_a
     assert _replay(ws_b.sent, []) == have_b
+
+
+# ------------------------------------------------- 재연결 중 구독 장부
+
+
+def test_reconnecting_socket_keeps_its_seats():
+    """끊긴 동안에도 자리는 차 있다 — 재연결 루프가 같은 목록을 다시 REG 한다."""
+    c = KiwoomRealtimeCollector("T", ["000001"], store=False, log=lambda _m: None)
+    assert c._live_ws == {}
+    assert c.subscribed_codes == ["000001"]
+
+
+def test_dual_key_does_not_double_register_during_a_reconnect():
+    import asyncio
+
+    a = KiwoomRealtimeCollector("A", ["000001"], store=False, log=lambda _m: None)
+    b = _FakeSubCollector(capacity=5)
+    added, rejected = asyncio.run(DualKeyCollector(a, b).add_codes(["000001", "000002"]))
+    assert added == ["000002"] and rejected == []
+    assert b.subscribed_codes == ["000002"], "A 가 다시 REG 할 종목을 B 에 또 붙이면 틱이 두 번 온다"
+
+
+def test_remove_while_disconnected_drops_the_code_from_the_next_reg():
+    import asyncio
+
+    c = KiwoomRealtimeCollector("T", ["000001", "000002"], store=False, log=lambda _m: None)
+    assert asyncio.run(c.remove_codes(["000001", "999999"])) == ["000001"]
+    assert c._groups[0] == ["000002"]
+    c._handshaking.add("1")                    # REG 가 이미 나갔을 수 있다
+    assert asyncio.run(c.remove_codes(["000002"])) == []
+    assert c._groups[0] == ["000002"]

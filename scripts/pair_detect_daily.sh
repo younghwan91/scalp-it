@@ -234,7 +234,8 @@ while [ "$(date +%s)" -lt "$END" ]; do
     --new-listing-days 5 \
     --breaking-interval 90 --breaking-min-weight 0.7 --breaking-max 3 \
     >> data/pair_detect.log 2>&1
-  echo "=== [$(date '+%F %T')] 감지기 종료(exit $?), 재시작 검토"
+  rc=$?   # 바로 받는다 — 아래 echo 안의 $(date) 가 $? 를 0 으로 덮어 크래시도 exit 0 으로 찍혔다
+  echo "=== [$(date '+%F %T')] 감지기 종료(exit $rc), 재시작 검토"
   sleep 5
 done
 echo "=== [$(date '+%F %T')] 장 마감, 짝꿍 감지기 일과 종료"
