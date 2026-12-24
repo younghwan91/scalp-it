@@ -16,7 +16,7 @@ from test_order_executor_fill_poll import FakeClock
 
 from scalp_it.adapters.kiwoom import KiwoomError
 from scalp_it.adapters.kiwoom_order import OrderIntent, OrderResult
-from scalp_it.realtime.order_executor import OrderExecutor
+from scalp_it.realtime.order_executor import LEADER_LOST, OrderExecutor
 
 T0 = datetime(2026, 8, 25, 9, 30, 0)
 CODE = "294570"
@@ -147,3 +147,39 @@ def test_dry_run_add_on_does_not_request_exemption():
     assert ex.positions[0].status == "filled"
     ex.on_tick(CODE, _t(2), 10300)
     assert len(c.buys) == 2 and c.own_add_on_qtys == [None, None]
+
+
+# ---------------------------------------------- 전량 청산 전에 추가매수를 정리한다
+
+
+def test_stop_cancels_a_resting_add_before_selling():
+    c, ex, pos = _filled_position()
+    ex.on_tick(CODE, _t(3), 8900)                      # 손절선(9000) 아래, 추가분 미체결
+    assert [x[0] for x in c.cancels] == ["B2"]
+    assert pos.add_pending_qty == 0
+    assert c.sells and c.sells[-1][1] == 1
+
+
+def test_leader_lost_cancels_a_resting_add_before_selling():
+    c, ex, pos = _filled_position()
+    ex.on_leader_state("124500", _t(3), LEADER_LOST)
+    assert [x[0] for x in c.cancels] == ["B2"] and pos.add_pending_qty == 0
+    assert pos.status == "selling" and c.sells[-1][1] == 1
+
+
+def test_exit_sells_an_add_that_filled_just_before():
+    c, ex, pos = _filled_position()
+    c.held = 2
+    ex.on_tick(CODE, _t(3), 8900)
+    assert not c.cancels and pos.qty == 2 and c.sells[-1][1] == 2
+
+
+def test_rejected_add_cancel_holds_the_sell_and_retries():
+    """취소 거부 = 방금 체결됐을 수 있다. 다음 틱에 체결을 확인하고 전량을 판다."""
+    c, ex, pos = _filled_position()
+    c._cancel_rc = 1
+    ex.on_tick(CODE, _t(3), 8900)
+    assert pos.status == "filled" and not c.sells
+    c.held = 2
+    ex.on_tick(CODE, _t(4), 8900)
+    assert pos.status == "selling" and c.sells[-1][1] == 2

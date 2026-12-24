@@ -724,10 +724,32 @@ async def _preempt_collect_slots(
     freed = plan_preemption(collect_taken, need=len(rejected), keep=keep)
     if not freed:
         return [], list(rejected)
-    await collector.remove_codes(freed)
-    for code in freed:
-        collect_taken.pop(code, None)
+    await _release_codes(collector, freed, collect_taken)
     return await collector.add_codes(rejected)
+
+
+async def _release_codes(collector: Any, codes: Sequence[str],
+                         registry: dict[str, float]) -> None:
+    """구독을 내리고 **실제로 내려간 것만** ``registry`` 에서 지운다.
+
+    해제가 실패하면(전송 오류·재접속 핸드셰이크 중) 그 종목은 계속 자리를 쥔다. 장부에서만
+    지우면 다시 내릴 주체가 없어 그날 내내 자리가 샌다 — 남겨 두고 다음 바퀴에 다시 시도한다.
+    """
+    await collector.remove_codes(codes)
+    still = set(collector.subscribed_codes)
+    for code in codes:
+        if code not in still:
+            registry.pop(code, None)
+
+
+def _not_watched(codes: Sequence[str], detector: PairDetector, collector: Any) -> list[str]:
+    """감지기가 모르거나 **지금 구독이 없는** 종목(순서 유지·중복 제거).
+
+    감지기 목록만 보면 안 된다. 식어서 구독을 내린 종목도 감지기에는 남아 있어, 다시
+    뜨거워져도 "이미 아는 종목"으로 걸러져 그날 다시는 붙지 못했다.
+    """
+    have = set(collector.subscribed_codes)
+    return [c for c in dict.fromkeys(codes) if c not in detector.codes or c not in have]
 
 
 async def _watch_leader_scan(
@@ -806,16 +828,14 @@ async def _watch_leader_scan(
                                             rank_max=detector.config.follower_rank_max):
                     hot[fol] = now
                     want.append(fol)
-            fresh = [c for c in dict.fromkeys(want) if c not in detector.codes]
+            fresh = _not_watched(want, detector, collector)
             if not fresh:
                 continue
             # 자리를 먼저 비운다 — 붙일 게 있는데 한도에 걸리면 그날 나머지 대장을
             # 영영 못 본다. 내리는 건 **이 스캐너가 붙였고 식은 것**뿐이다.
             stale = _stale_scan_codes(hot, base, guard, keep_after=now - args.leader_scan_ttl)
             if stale:
-                await collector.remove_codes(stale)
-                for c in stale:
-                    hot.pop(c, None)
+                await _release_codes(collector, stale, hot)
             added, rejected = await collector.add_codes(fresh)
             if rejected:
                 # 수집이 잡은 자리를 뺏어서라도 붙인다 — 대장을 못 보면 그날 그
@@ -940,13 +960,14 @@ async def _watch_entry_cutoff(
     if guard is None or not args.no_entry_after.strip():
         return
     while True:
-        await asyncio.sleep(_NO_ENTRY_AFTER_POLL_S)
+        # 먼저 보고 쉰다 — 창이 지난 뒤 재시작하면 첫 대기 동안 신규 진입이 열려 있었다.
         hhmm = datetime.now().strftime("%H%M")  # noqa: DTZ005 — KST naive
         if past_cutoff(hhmm, args.no_entry_after):
             guard.set_size_multiplier(0.0)
             bus.notice(f"[오후차단] {args.no_entry_after} 경과 — 신규 진입 금지"
                        f"(만쥬: 오후 추격 매매 배제). 청산은 계속 돈다")
             return
+        await asyncio.sleep(_NO_ENTRY_AFTER_POLL_S)
 
 
 async def _watch_collect_fill(
@@ -1039,9 +1060,7 @@ async def _watch_collect_fill(
             stale = plan_evictions(taken, now=now, ttl=args.collect_fill_ttl,
                                    keep=keep)
             if stale:
-                await collector.remove_codes(stale)
-                for code in stale:
-                    taken.pop(code, None)
+                await _release_codes(collector, stale, taken)
             subscribed = collector.subscribed_codes
             # 감지기가 아는 종목은 후보에서 뺀다 — 그쪽은 매매 자리다.
             want = [c for c in fill_pool([*pins, *movers], pool)
@@ -1102,7 +1121,7 @@ async def _watch_breaking_materials(
                 continue
             codes = breaking_materials([(c, m) for _, c, m in rows],
                                        min_weight=args.breaking_min_weight)
-            fresh = [c for c in codes if c not in detector.codes]
+            fresh = _not_watched(codes, detector, collector)
             take, defer = fresh[:args.breaking_max], fresh[args.breaking_max:]
             # 커서는 **이번에 실제로 처리한 데까지만** 전진시킨다. 먼저 끝까지 밀면
             # 상한(breaking_max)에 걸려 못 붙인 종목이 영영 후보에 다시 안 오른다.
@@ -1430,6 +1449,10 @@ def build_poslog(args: argparse.Namespace, guard: RiskGuard | None) -> PositionL
     if guard is None or args.dry_run:
         return None
     poslog = PositionLogSink(args.position_log, basis=args.fill_basis)
+    today = date.today()  # noqa: DTZ011 — KST naive
+    if guard.restore_day(poslog.read_day(today), today):
+        print(f"# 재시작 — 오늘 포지션 로그에서 가드 상태 복원: {guard.status_line()}",
+              file=sys.stderr, flush=True)
     guard.attach_sink(poslog)
     return poslog
 
@@ -1499,7 +1522,7 @@ def run_realtime(args: argparse.Namespace, conn: Any, detector: PairDetector,
     finally:
         _stop_background(bus, executor)   # 예외로 빠져도 웹훅 큐를 비우고 갱신 스레드를 멈춘다
     if guard is not None:
-        guard.flush_expired(datetime.now())  # noqa: DTZ005
+        guard.close_session(datetime.now())  # noqa: DTZ005
         print(guard.status_line(), flush=True)
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
@@ -1851,6 +1874,9 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
         if fill_conn is not None:
             with contextlib.suppress(Exception):
                 fill_conn.close()
+    if guard is not None:
+        guard.close_session(datetime.now())  # noqa: DTZ005
+        print(guard.status_line(), file=sys.stderr, flush=True)
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
         print(executor.summary(), file=sys.stderr, flush=True)
