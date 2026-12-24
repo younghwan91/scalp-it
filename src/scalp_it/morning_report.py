@@ -101,7 +101,7 @@ def render(m: dict[str, Any], logs: dict[str, str]) -> str:
         f"| 방아쇠 구간 종목 | **{zone}** |",
         f"| 상한가 도달(구독분) | {m.get('subscribed_touched_limit', 0)} |",
         f"| 구독 종목(하루 누적) | {m.get('codes', 0)} |",
-        f"| 동시 구독 최대 | {m.get('max_concurrent', 0)} / 정원 50 |",
+        f"| 동시 구독 최대 | {m.get('max_concurrent', 0)} |",
         f"| 저장 틱 | {m.get('ticks', 0):,} |",
     ]
     if m.get("zone_list"):

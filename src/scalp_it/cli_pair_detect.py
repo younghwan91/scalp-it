@@ -2274,7 +2274,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "80번: 매도세 면제 ETF 틱 수집")
     p.add_argument("--collect-pin-file", default="",
                    help="한 줄 또는 쉼표 구분 종목 파일 — --collect-pin 에 더해 고정 수집한다(저장만). "
-                        "다른 전략이 전일 마감 뒤 떨구는 목록용. 없으면 조용히 건너뛴다")
+                        "다른 전략이 전일 마감 뒤 떨구는 목록용. 없으면 경고하고 인자 목록만 쓴다")
     p.add_argument("--etf-shadow", default="",
                    help="쉼표 구분 ETF — 81번 체결강도 규칙을 소켓에서 그림자로 돌린다(주문 없음)")
     p.add_argument("--etf-shadow-log", default="data/etf81_shadow.jsonl")

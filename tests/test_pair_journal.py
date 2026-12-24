@@ -13,15 +13,25 @@
 수 없다 — 그 간극을 메우는 게 이 모듈이다.
 """
 
+import importlib.util
 import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pytest
 
 from scalp_it.journal import (
+    _EXIT_STORY,
     JournalEntry,
+    _notice_entry,
     build_entries,
     render_journal,
     why_entered,
     why_exited,
 )
+from scalp_it.realtime.pair_detector import FilteredSignal
 
 
 def _alert(**kw):
@@ -173,3 +183,35 @@ def test_load_keeps_only_that_days_notices(tmp_path):
     recs, notices = mod._load(str(log), "2026-09-09")
     assert len(recs) == 1
     assert [n["notice"][:10] for n in notices] == ["[09:01:00]"]
+
+
+@pytest.mark.parametrize(("leader", "leader_name", "follower", "follower_name"), [
+    ("035720", "카카오", "294570", "쿠콘"),
+    ("0155E0", "", "294570", "쿠콘"),                       # 영문이 섞인 단축코드
+    ("035720", "KB 발해(우)", "0155E0", "이름 셋 띄움"),
+])
+def test_a_filtered_notice_survives_both_parsers(leader, leader_name, follower, follower_name):
+    """감지기가 쓰는 줄을 일지와 반사실이 그대로 읽는다 — 못 읽은 배제는 아무 데도 안 세어진다."""
+    line = FilteredSignal(ts=datetime(2026, 12, 24, 9, 30), leader=leader, follower=follower,
+                          price=1000.0, entry=1000.0, reason="depth_short",
+                          leader_name=leader_name, follower_name=follower_name).to_line()
+    entry = _notice_entry(line)
+    assert (entry.leader, entry.follower) == (leader, follower)
+    assert entry.leader_name == (leader_name or leader)
+    assert _counterfactual()._parse_notice(line)[2:4] == (leader, follower)
+
+
+def _counterfactual():
+    path = Path(__file__).parents[1] / "scripts" / "filter_counterfactual.py"
+    spec = importlib.util.spec_from_file_location("filter_counterfactual", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_every_exit_reason_the_guard_books_has_a_story():
+    src = (Path(__file__).parents[1] / "src/scalp_it/realtime/risk_guard.py").read_text(encoding="utf-8")
+    reasons = set(re.findall(r'_close\([^)]*"([가-힣()]+)"', src))
+    assert "본절탈출" in reasons
+    assert reasons <= set(_EXIT_STORY)
