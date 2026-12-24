@@ -797,7 +797,7 @@ async def _watch_leader_scan(
             if not leaders:
                 continue
             now = loop.time()
-            sectors = _scan_sectors(args, [r.code for r in scanned])
+            sectors = await asyncio.to_thread(_scan_sectors, args, [r.code for r in scanned])
             # 무리는 **감지기와 같은 규칙**으로 정한다 — 실전 테마가 있으면 테마,
             # 없으면 27종 섹터. 다른 규칙이면 스캐너가 붙인 짝꿍을 감지기가 안 산다.
             groups = {c: _group_key(c, detector, sectors) for c in sectors}
@@ -815,6 +815,10 @@ async def _watch_leader_scan(
             fresh = _not_watched(want, detector, collector)
             if not fresh:
                 continue
+            # 메타 조회는 새 접속을 열어 0.4초쯤 걸린다(DB 가 응답이 없으면 5초). 루프에서 돌리면 그동안
+            # 틱·PING·청산 판정이 전부 멈춘다. **구독 전에** 끝낸다 — 감지기는 모르는 코드의 틱을 버린다.
+            meta = await asyncio.to_thread(
+                _breaking_meta, args, fresh, scan_bases=_scan_bases(scanned))
             # 자리를 먼저 비운다 — 붙일 게 있는데 한도에 걸리면 그날 나머지 대장을
             # 영영 못 본다. 내리는 건 **이 스캐너가 붙였고 식은 것**뿐이다.
             stale = _stale_scan_codes(hot, base, guard, keep_after=now - args.leader_scan_ttl)
@@ -833,8 +837,7 @@ async def _watch_leader_scan(
             enter = codes_to_enter(fresh, added, rejected)
             already = [c for c in enter if c not in added]
             if enter:
-                det_added = detector.add_codes(
-                    enter, **_breaking_meta(args, enter, scan_bases=_scan_bases(scanned)))
+                det_added = detector.add_codes(enter, **meta)
                 # **주문 화이트리스트도 같이 넓힌다.** 안 그러면 감지기는 신호를
                 # 내는데 주문이 전부 차단된다 — 스캔을 붙여놓고 못 사는 상태다.
                 _allow_orders(executor, det_added)
@@ -1110,6 +1113,7 @@ async def _watch_breaking_materials(
             _mark_seen(seen, rows, defer)
             if not take:
                 continue
+            meta = await asyncio.to_thread(_breaking_meta, args, take)   # 구독 전에(대장스캔과 같은 이유)
             added, rejected = await collector.add_codes(take)
             if rejected:
                 # §6 의 돌발 재료는 그 순간을 놓치면 끝이다 — 수집 자리를 뺏는다.
@@ -1123,7 +1127,6 @@ async def _watch_breaking_materials(
             # 종목도 챙긴다(codes_to_enter).
             enter = codes_to_enter(take, added, rejected)
             if enter:
-                meta = _breaking_meta(args, enter)
                 det_added = detector.add_codes(enter, **meta)
                 _allow_orders(executor, det_added)
                 bus.notice(f"[돌발재료] 장중 편입 {len(det_added)}종목: "

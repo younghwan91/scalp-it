@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -225,6 +226,57 @@ def test_breaking_disclosure_is_subscribed_watched_and_orderable(monkeypatch, cr
     conn.close()
     assert allowed == ["000006"]
     assert "000006" in collector.subscribed_codes and "000006" in detector.codes
+
+
+@pytest.mark.parametrize("watcher", ["leader_scan", "breaking"])
+def test_a_slow_db_does_not_stall_the_loop_and_metadata_comes_before_the_subscription(
+        monkeypatch, cron_args, tmp_path, watcher):
+    """편입 메타 조회가 루프에서 돌면 그동안 틱·PING·청산이 멈춘다. 구독 뒤에 돌면 첫 틱들이 버려진다."""
+    events: list[str] = []
+
+    def slow_connect(_dsn):
+        events.append("db")
+        time.sleep(0.5)
+        raise OSError("db down")
+
+    class Collector(_Collector):
+        async def add_codes(self, codes):
+            events.append("reg")
+            return await super().add_codes(codes)
+
+    monkeypatch.setattr("scalp_it.intraday.store.connect", slow_connect)
+    _fake_kiwoom(monkeypatch, fetch_rank_rows=lambda _s, **_k: [
+        {"stk_cd": "000006", "stk_nm": "x", "cur_prc": "1250", "flu_rt": "25.0"}])
+    monkeypatch.setattr(C, "_LEADER_SCAN_MIN_INTERVAL_S", 0)
+    monkeypatch.setattr(C, "_BREAKING_MIN_INTERVAL_S", 0)
+    cron_args.leader_scan_interval = cron_args.breaking_interval = 0.01
+    cron_args.leader_scan_window = "0000-2359"
+    filed = iter([[]])                        # 기동 시점엔 공시 없음, 그 뒤 000006 접수
+    monkeypatch.setattr("scalp_it.universe.fetch_new_disclosures",
+                        lambda *_a, **_k: next(filed, [("2", "000006", "공급계약")]))
+    collector, detector = Collector("000010"), _detector(cron_args, "000010")
+    watch = {"leader_scan": C._watch_leader_scan, "breaking": C._watch_breaking_materials}[watcher]
+    gaps: list[float] = []
+
+    async def with_heartbeat():
+        async def beat():
+            last = time.monotonic()
+            while True:
+                await asyncio.sleep(0.005)
+                now = time.monotonic()
+                gaps.append(now - last)
+                last = now
+
+        task = asyncio.create_task(beat())
+        try:
+            await watch(collector, detector, _bus(), cron_args)
+        finally:
+            task.cancel()
+
+    _run_until(with_heartbeat, lambda: "000006" in detector.codes)
+    assert max(gaps) < 0.4
+    # 첫 구독 전에 끝난 조회: 대장스캔은 섹터 + 메타, 돌발재료는 메타
+    assert events[:events.index("reg")] == ["db"] * (2 if watcher == "leader_scan" else 1)
 
 
 # ------------------------------------------------------------------ 유니버스 조립
