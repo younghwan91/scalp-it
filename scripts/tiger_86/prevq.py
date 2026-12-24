@@ -30,9 +30,14 @@ if not f.exists():
         print(f"[prevq] {day} 일봉 없음(휴장일) — 문턱 파일을 그대로 둔다")
         sys.exit(0)
     F83.build_day(conn, day, forward_ok=True)
+    if not f.exists():   # 수집 불량일은 캐시를 만들지 않는다. 읽는 쪽이 묵은 문턱임을 경고한다
+        print(f"[prevq] {day} 캐시 없음(수집 불량일) — 문턱 파일을 그대로 둔다")
+        sys.exit(0)
 rows = pickle.loads(f.read_bytes())["rows"]
 v = rows.dstr30.to_numpy(np.float64)
 v = v[np.isfinite(v)]
 out = Path(__file__).resolve().parents[2] / "data" / "tiger86_prevq.json"
-out.write_text(json.dumps({"day": day, "q99_dstr30": float(np.quantile(v, 0.99)), "rows": int(len(v))}))
+tmp = out.with_suffix(".tmp")
+tmp.write_text(json.dumps({"day": day, "q99_dstr30": float(np.quantile(v, 0.99)), "rows": int(len(v))}))
+tmp.replace(out)
 print(out.read_text())

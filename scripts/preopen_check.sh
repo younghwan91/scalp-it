@@ -246,6 +246,23 @@ else
   [ "$SNAP_ROWS" = "100" ] && warn "그룹이 정확히 100개다 — 연속조회가 첫 페이지에서 끊겼을 수 있다(kiwoom-client 핀 확인)"
 fi
 
+# 직전 거래일 분봉은 기준가의 유일한 출처다(15:45 크론, 하루 한 번). 비면 유니버스가 비어 그날 신호가 없다 —
+# 10-28·11-10 이 그랬는데 이 점검은 FAIL 0 이었다.
+if [ -r "$KQ_ENV" ]; then
+  MIN_OUT="$(set -a; . "$KQ_ENV"; set +a; "$UV" run --extra pg python -c '
+from datetime import date
+from scalp_it.adapters.db import connect
+from scalp_it.regular_session import minute_bars_gap
+con = connect()
+print("GAP=" + (minute_bars_gap(con, date.today()) or ""))
+con.close()' 2>&1 | tail -1)"
+  case "$MIN_OUT" in
+    GAP=)  ok "직전 거래일 분봉이 마감까지 있다(기준가)" ;;
+    GAP=*) bad "기준가를 못 구한다: ${MIN_OUT#GAP=} — 개장 전에 scalp-intraday 를 다시 돌릴 것(감지기가 뜬 뒤엔 금지)" ;;
+    *)     bad "분봉 신선도 점검 실패 — $MIN_OUT" ;;
+  esac
+fi
+
 # ─────────────────────────────────────────────────────────── 6. 기록할 자리
 sec "6) 로그·디스크"
 
