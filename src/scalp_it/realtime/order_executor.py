@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING
 
 from krx_quant_core.backtest.fills import limit_buy_filled, limit_sell_filled
 
+from ..adapters.kiwoom import KiwoomError
 from .risk_guard import LEADER_HOLDING, LEADER_LOST
 
 if TYPE_CHECKING:
@@ -158,6 +159,8 @@ class OrderExecutor:
         self._clock = clock
         self._last_fill_poll: dict[tuple[str, str], float] = {}
         self._forced_fill_poll: set[tuple[str, str]] = set()
+        #: 비어 있지 않으면 신규 진입 정지 사유(:meth:`_halt_if_unknown`). 청산은 계속 돈다.
+        self.entries_halted: str = ""
         self.positions: list[LivePosition] = []
         self.history: list[LivePosition] = []
 
@@ -190,12 +193,30 @@ class OrderExecutor:
 
     # ----- 진입 --------------------------------------------------------------
 
+    def _halt_if_unknown(self, code: str, exc: Exception) -> None:
+        """매수 POST 가 **접수됐는지 모르는** 실패면 그날 신규 진입을 멈춘다(실주문만).
+
+        브로커가 답한 거부(``KiwoomError``)는 주문이 없다는 뜻이다. 타임아웃·끊김·깨진 응답은
+        주문이 살아 있을 수 있고, 붙으면 아무도 안 파는 주식이 된다. 자동 대사는 아직 없으므로
+        더 사지 않고 사람을 부른다. HTTP 5xx 도 접수 여부를 모른다.
+        """
+        rejected = isinstance(exc, KiwoomError) and " HTTP 5" not in str(exc)
+        if not self._live or rejected:
+            return
+        self.entries_halted = f"{code} 매수 접수 여부 불명({type(exc).__name__})"
+        self._notice(f"[주문][경보][중대] {self.entries_halted} — HTS 에서 미체결·잔고를 직접 확인할 것. "
+                     f"오늘 신규 매수를 멈춘다(보유분 청산은 계속)")
+
     def on_signal(self, alert: Alert) -> OrderResult | None:
         """가드 통과 알림 하나 → 1주 지정가 매수. dedup·차단 시 None 반환 가능."""
         code = alert.follower
         # dedup — 이미 활성 포지션이 있으면 두 번째 매수를 건너뛴다.
         if self._active_for(code) is not None:
             self._notice(f"[주문] dedup — {alert.follower_name or code} 이미 활성 포지션, 매수 생략")
+            return None
+        if self.entries_halted:
+            self._notice(f"[주문] 신규 진입 정지 중 — {alert.follower_name or code}: "
+                         f"{self.entries_halted}")
             return None
         qty = self.effective_qty()
         if qty <= 0:
@@ -209,6 +230,7 @@ class OrderExecutor:
                 code, qty, entry, live=self._live, ref_price=alert.price
             )
         except Exception as exc:  # noqa: BLE001 — N-2: 매수 거부로 프로세스 크래시 금지
+            self._halt_if_unknown(code, exc)
             self._notice(
                 f"[주문][경보] 매수 실패(예외) — {alert.follower_name or code} "
                 f"@ {entry:,}: {exc} · 포지션 열지 않고 스킵"
@@ -411,6 +433,8 @@ class OrderExecutor:
         """
         if not self._pyramid_arms:
             return
+        if pos.add_pending_qty <= 0 and self.entries_halted:
+            return
         if pos.add_pending_qty > 0:
             add_due = pos.add_deadline is not None and ts >= pos.add_deadline
             if self._check_add_fill(pos, price, force=add_due):
@@ -455,6 +479,7 @@ class OrderExecutor:
                 result = self._client.buy_limit(pos.code, add_qty, add_price, live=False,
                                                 ref_price=price)
         except Exception as exc:  # noqa: BLE001 — N-2 와 동일 원칙: 매수 실패로 크래시 금지
+            self._halt_if_unknown(pos.code, exc)
             self._notice(
                 f"[주문][경보] 불타기 실패(예외) — {pos.name}({pos.code}) @ {add_price:,}: "
                 f"{exc} · 이 단계 건너뜀"

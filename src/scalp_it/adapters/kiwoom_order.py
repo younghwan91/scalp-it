@@ -70,8 +70,9 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, ClassVar, NamedTuple
 
@@ -745,8 +746,32 @@ class KiwoomOrderClient:
 
         판정 순서(코드 형식 → 블록리스트 → 동적 매수차단 → 화이트리스트 → 수량 → 가격 →
         횟수)와 사유 문자열은 코어 :class:`~krx_quant_core.execution.OrderGuard` 에 있다.
+
+        **매도에는 주문당 수량 상한(``max_qty``)과 횟수 상한을 걸지 않는다.** 둘 다 새 위험을
+        늘리지 않으려는 문턱인데 매도는 위험을 줄인다. 걸어 두면 불타기로 2주가 된 포지션의
+        손절이 "수량 상한(1) 초과"로 매 틱 거부되고, 왕복 두 번을 한 종목은 세 번째 손절이
+        "횟수 상한"에 막힌다. 하드캡·블록리스트·화이트리스트·가격밴드는 매도에도 그대로다.
+        매도도 횟수에는 **센다** — 그만큼 새 매수가 일찍 막힌다(보수적인 쪽).
         """
+        if intent.side == "sell":
+            cfg = self._order_guard.config
+            relaxed = replace(cfg, max_qty=cfg.max_qty_hard_cap,
+                              max_orders_per_code=0, max_orders_total=0)
+            return evaluate_order(intent, ref_price, relaxed,
+                                  dynamic_buy_block=self._order_guard.dynamic_buy_block)
         return self._order_guard.reason(intent, ref_price)
+
+    def restore_order_counts(self, codes: Iterable[str]) -> int:
+        """재시작 전에 낸 오늘 주문을 횟수 상한에 다시 센다 → 센 건수.
+
+        카운터는 메모리에만 있다. 크래시 재시작마다 0 이 되면 "하루 20회"가 재시작 횟수만큼
+        곱해진다.
+        """
+        n = 0
+        for code in codes:
+            self._order_guard.record_order(normalize_code(code))
+            n += 1
+        return n
 
     # ----- 발주 --------------------------------------------------------------
 
@@ -898,6 +923,29 @@ class OrderLogSink:
             fh.write(line + "\n")
         if self.echo:
             print("[주문] " + self._human(result), flush=True)
+
+    def passed_codes(self, day: date, *, live: bool) -> list[str]:
+        """``day`` 에 가드를 통과한 매수·매도의 종목코드(주문마다 하나).
+
+        취소는 원래 안 센다. 실발주와 dry-run 은 따로 센다 — 리허설이 실주문 한도를 먹지 않게.
+        파일이 없으면 빈 목록이고, **있는데 못 읽으면 예외**다(호출부가 실행기를 끈다).
+        """
+        try:
+            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            return []
+        out: list[str] = []
+        for line in lines:
+            if not line.startswith('{"ts":"' + day.isoformat()):
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if (rec.get("side") in ("buy", "sell") and not rec.get("blocked")
+                    and bool(rec.get("dry_run")) is not live):
+                out.append(str(rec.get("code") or ""))
+        return out
 
     @staticmethod
     def _human(result: OrderResult) -> str:
