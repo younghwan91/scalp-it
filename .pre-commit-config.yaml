@@ -2,7 +2,7 @@
 #
 # `pre-commit install` 은 쓰지 않는다 — 이 레포는 core.hooksPath=.githooks(커밋 신원 훅)라
 # pre-commit 이 설치를 거부한다. 손으로 돌릴 때:
-#   uvx pre-commit@4.2.0 run --from-ref origin/main --to-ref HEAD   # 브랜치에서 바뀐 파일
+#   uvx pre-commit@4.2.0 run --from-ref origin/develop --to-ref HEAD   # 브랜치에서 바뀐 파일
 #   uvx pre-commit@4.2.0 run --files <파일...>
 #
 # 잠긴 사전등록 문서·*.lock·연구 원장(RUNS.jsonl·TRIALS.jsonl·OOS.json)은 어떤 훅도 고치지 않게

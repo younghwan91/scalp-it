@@ -51,7 +51,7 @@ uv sync --all-extras                  # uv sync는 안 준 extra를 지운다. -
 uv run pytest -q                      # 약 1,600개, 45초. CI(.github/workflows/ci.yml)도 push·PR마다 돌리지만 푸시 전에 직접 돌린다
 uv run ruff check <바꾼 파일>          # 레포 전체에는 기존 위반이 수백 건 있다. 대량 자동 수정 금지
 uv run --with mypy==1.15.0 mypy        # 타입 검사. 대상은 pyproject [tool.mypy] files 허용 목록
-uvx pre-commit@4.2.0 run --from-ref origin/main --to-ref HEAD  # 바뀐 파일 위생 검사. core.hooksPath 때문에 `pre-commit install` 은 안 된다
+uvx pre-commit@4.2.0 run --from-ref origin/develop --to-ref HEAD  # 바뀐 파일 위생 검사. core.hooksPath 때문에 `pre-commit install` 은 안 된다
 uv run python scripts/forward_verdicts.py           # 전진 최종 판정 모아보기 (읽기 전용)
 uv run --extra pg python scripts/<x>.py ...         # DB 쓰는 스크립트. DSN은 ../quant-airflow/.env의 KR_QUANT_DB
 deploy/research_run.sh uv run python <학습·대규모 스크립트>  # 무거운 연구는 반드시 이 래퍼로 (라이브와 같은 호스트)
@@ -59,9 +59,9 @@ deploy/research_run.sh uv run python <학습·대규모 스크립트>  # 무거�
 - `.venv`를 activate하지 않는다. `VIRTUAL_ENV`가 아직 옛 경로 `~/Documents/git/...`를 가리킨다. 항상 `uv run`을 쓴다.
 - RL·밴딧 연구 스크립트(`forward_gate.py`, `tiger_86/`, `collect_health.py`)는 전용 venv `~/of80/.rlvenv/bin/python`으로
   돈다. 학습 산출물은 `~/of80/*`에 있다.
-- 워크트리는 전역 규칙대로 `~/git/.harness-wt/scalp-it/<이름>`에 만든다. `scripts/_envload.py`가 조상 폴더마다
-  형제 `quant-airflow/.env`를 찾으므로 그 깊이에서도 `uv run pytest -q`가 돈다(2026-11-19 전엔 한 단계 위만 봐서
-  수집 오류로 0건에서 멈췄다).
+- 워크트리는 전역 규칙대로 Orca 가 `~/orca/workspaces/scalp-it/<이름>`에 만든다(`orca-cli` 스킬). 그 위치에는 조상 폴더 옆에
+  `quant-airflow/.env`가 없다. 테스트는 `tests/conftest.py`가 `SCALP_ENVLOAD_OPTIONAL=1`을 켜서 그대로 돌고, `scripts/_envload.py`를
+  쓰는 DB 스크립트는 `FileNotFoundError`로 멈추므로 `KR_QUANT_DB`를 환경에 올리고 같은 변수를 켠 뒤 돌린다.
 
 ## 라이브 운영: 이 PC(simnode)가 장중 라이브 호스트다 (2026-10-07부터)
 - 평일 08:30~18:30에는 크론이 `~/git/scalp-it` 체크아웃으로 감지기(08:55~15:20)·수집·DART·리포트·`kqc nightly`를 돌린다.
@@ -133,6 +133,9 @@ deploy/research_run.sh uv run python <학습·대규모 스크립트>  # 무거�
   - 참고 구현: quant-airflow `collectors/news_judge.py`(배치 원장, create 재시도 금지), swing-it `src/swing_it/news/judge.py`.
 
 ## Git
+- 브랜치는 git flow 다. 작업 PR(`feat/`·`fix/`·`docs/`·`chore/`)은 `develop`으로 보내 squash 머지한다. `main`은 `release/x.y.z`(머지 커밋,
+  그 뒤 `vx.y.z` 태그)와 `hotfix/`(그 뒤 `main`을 `develop`에 되머지)만 받는다. 두 브랜치 모두 ruleset("main via PR"·"develop via PR")이
+  지키고 상태 검사가 strict 라 직접 푸시는 거부된다. 라이브에 반영되는 것은 `main`뿐이다(다음 평일 07:50).
 - 커밋 신원은 레포 설정(`you@example.com`)을 그대로 쓴다. 세션 컨텍스트의 다른 이메일로 `git -c user.email=...`를
   쓰지 않는다. `.githooks/pre-commit`이 막는다(2026-08-29 사고). 새 클론에서는 `git config core.hooksPath .githooks`를 실행한다.
 - 커밋 메시지는 영문 Conventional Commits 형식을 쓴다. 예: `fix(realtime): ...`, `research(106): ...`, `docs(readme): ...`, `chore(cron): ...`
