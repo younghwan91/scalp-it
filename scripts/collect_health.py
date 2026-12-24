@@ -31,8 +31,22 @@ THRESHOLD = 0.90
 TOTAL_MIN = 380            # 09:00~15:19 (마지막 분은 집계에서 흔히 비어 380 으로 센다)
 
 
+def market_traded(conn, day: str) -> bool:
+    """그날 장이 섰나 — 틱과 **다른 경로**(15:45 REST 분봉)로 본다. 한 행이라도 있으면 거래일이다."""
+    import pandas as pd
+
+    nxt = (pd.Timestamp(day) + pd.Timedelta(days=1)).date().isoformat()
+    cur = conn.cursor()
+    cur.execute("select 1 from minute_bars where ts >= %s and ts < %s limit 1", (day, nxt))
+    return cur.fetchone() is not None
+
+
 def coverage(conn, day: str) -> dict | None:
-    """→ {cover, minutes, codes, ticks, last_tick} 또는 거래가 아예 없으면 None."""
+    """→ {cover, minutes, codes, ticks, last_tick} 또는 거래가 아예 없으면 None.
+
+    틱이 0건이어도 장이 섰던 날이면 cover 0 이다. 예전엔 "휴장"으로 적어, 감지기가 하루 종일
+    재시작만 한 날(2026-10-28·11-10)이 불량일 목록에서 빠졌다.
+    """
     import pandas as pd
 
     nxt = (pd.Timestamp(day) + pd.Timedelta(days=1)).date().isoformat()
@@ -41,7 +55,9 @@ def coverage(conn, day: str) -> dict | None:
         "count(*) n, max(ts)::time t from ticks where ts >= %s and ts < %s",
         conn, params=(day, nxt)).iloc[0]
     if not int(r.n):
-        return None
+        if not market_traded(conn, day):
+            return None
+        return {"cover": 0.0, "minutes": 0, "codes": 0, "ticks": 0, "last_tick": None}
     return {"cover": round(min(1.0, int(r.m) / TOTAL_MIN), 3), "minutes": int(r.m),
             "codes": int(r.c), "ticks": int(r.n), "last_tick": str(r.t)}
 

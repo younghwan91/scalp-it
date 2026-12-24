@@ -310,6 +310,7 @@ class Position:
             "follower_name": self.follower_name,
             "alert_ts": self.alert_ts.isoformat(sep=" ", timespec="seconds"),
             "entry": round(self.eff_entry(), 4),
+            "notional": self.notional,
             "status": self.status,
             "exit_reason": self.exit_reason,
             "leader_lost": self.leader_lost,

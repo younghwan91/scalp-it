@@ -168,6 +168,10 @@ def build_entries(alerts: Iterable[dict[str, Any]],
     for c in closes:
         if c.get("event") not in (None, "close", "unfilled"):
             continue
+        # 반대 체결가정의 그림자는 같은 (alert_ts, 종목)을 쓴다 — 넣으면 나중에 쓰인 쪽이 이겨
+        # 회계가 미체결인 건을 낙관 가정의 수익으로 적는다. 국면 차단 그림자는 짝이 없어 남긴다.
+        if c.get("shadow") and not c.get("blocked"):
+            continue
         key = (str(c.get("alert_ts") or c.get("ts") or ""), str(c.get("follower") or ""))
         by_key[key] = c
 
