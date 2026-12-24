@@ -97,7 +97,7 @@ Everything runs on a **single host (`simnode`)** — the canonical crontab is [`
 
 `scripts/db_guard.sh` (intraday DB container health guard) is excluded from cron.
 
-**One Kiwoom App key = one WebSocket session.** Therefore `scalp-tick-collect` is not launched separately; the pair detector handles collection (45 tickers). Launching both simultaneously kicks one another and drops ticks.
+**One Kiwoom App key = one WebSocket session.** Therefore `scalp-tick-collect` is not launched separately; the pair detector handles collection. Launching both simultaneously kicks one another and drops ticks.
 
 ## DB Dependency (Caution)
 
@@ -107,7 +107,7 @@ Collectors and detectors run on a single host and write directly to `quant-airfl
 
 ## Shared Core Dependency (`krx-quant-core`)
 
-Market-specific rules and order guards are **not duplicated in this repo**—they are imported from [krx-quant-core](https://github.com/younghwan91/krx-quant-core) (v0.7.0, pinned in `pyproject.toml`). Sharing the exact same functions as `daytrade-it` and `swing-it` keeps backtests, live execution, and sibling repos consistent.
+Market-specific rules and order guards are **not duplicated in this repo**—they are imported from [krx-quant-core](https://github.com/younghwan91/krx-quant-core) (version pinned in `pyproject.toml`). Sharing the exact same functions as `daytrade-it` and `swing-it` keeps backtests, live execution, and sibling repos consistent.
 
 | `scalp-it` symbol (importable as-is) | Core canonical source |
 |---|---|
@@ -153,11 +153,11 @@ For prerequisites and installation, start with the [README](../README.en.md#setu
 
 - **Optional environment variables**: `KIWOOM_APP_KEY_2` / `KIWOOM_APP_SECRET_2` (second WS session doubling subscription capacity), `PAIR_ALERT_DISCORD_WEBHOOK` (alerts), `SCALP_QUOTE_EVENTS=0` (disable orderbook event collection). Full table in [ARCHITECTURE.md §5.4](../ARCHITECTURE.md#54-환경변수) (Korean).
 
-**Intraday real-time** — The commands below hit the live API and write to the live DB. Since cron already runs them, only run manually when avoiding duplicate App key sessions.
+**Intraday real-time** — The commands below hit the live API and write to the live DB. Cron already runs them, so do not start them by hand during market hours (weekdays 08:30–18:30 KST). One App key holds 33 tickers; asking the collector for more opens two connections on the same key, and they disconnect each other.
 
 ```bash
 uv run --extra pg scalp-pair-detect --live --live-order --duration 09:00-15:20   # Pair detector (dry-run without --confirm-real)
-uv run scalp-tick-collect --auto 45 --duration 08:50-15:40                        # Tick & orderbook collector daemon (0B/0D)
+uv run scalp-tick-collect --auto 33 --duration 08:50-15:40                        # Tick & orderbook collector daemon (0B/0D)
 uv run scalp-tick-health --minutes 20                                             # Collection health check (read-only)
 ```
 
@@ -175,7 +175,7 @@ The detector example above uses parser defaults. Production behavior is governed
 
 Full weekday cron timeline is in [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-평일-크론-타임라인) (Korean); canonical source is [`deploy/crontab.simnode`](../deploy/crontab.simnode).
 
-**Batch & verification**
+**Batch & verification** — The first two commands call Kiwoom with the live App key; do not run them by hand during market hours (weekdays 08:30–18:30 KST).
 
 ```bash
 uv run scalp-theme-snapshot --sleep 0.3                      # Today's Kiwoom theme membership snapshot

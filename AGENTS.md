@@ -71,7 +71,7 @@ deploy/research_run.sh uv run python <학습·대규모 스크립트>  # 무거�
   다른 브랜치에 있으면 그 브랜치 코드가 그날 장중에 돈다. 반대로 main에 푸시한 것은 다음 날 07:50에 그대로 라이브가 된다.
 - 키움 App key 1개는 WebSocket 세션 1개다. 장중에 `scalp-pair-detect`, `scalp-tick-collect`, `scalp-intraday`처럼
   키움을 쓰는 명령을 손으로 띄우지 않는다. 같은 키로 붙으면 라이브 소켓이 밀려나고, 틱은 소급 수집이 불가능하다.
-- 감지기는 2026-09-16부터 dry-run이다(실행줄에 `--confirm-real` 없음. 스크립트 30줄의 "켜짐" 주석은 낡았다).
+- 감지기는 2026-09-16부터 dry-run이다(실행줄에 `--confirm-real` 없음.).
   `--confirm-real`을 다시 넣는 일은 PROMOTION_CHECKLIST를 통과하고 사용자가 승인한 뒤에만 한다.
 - 크론을 바꿀 때는 `deploy/crontab.simnode`를 고쳐 커밋한다. 07:50 동기화가 이 파일로 설치하므로 `crontab -e`로 고친 내용은 덮인다.
 - `pair_detect_daily.sh`의 플래그는 테스트가 고정한다(`tests/conftest.py`, `test_profit_giveback.py`,
@@ -120,7 +120,7 @@ deploy/research_run.sh uv run python <학습·대규모 스크립트>  # 무거�
   보류한다 — 둘 다 조용하다(11-13~19 GitHub Actions 결제 문제로 엿새 보류). 개장 전 점검 8) 이 이를 경고한다.
 
 ## 코드 규칙
-- 시장 규칙, 주문 가드, 체결 판정, 검증 통계의 정본은 `krx-quant-core`다(README "공통 코어 의존성" 표). 여기에 사본을 두지
+- 시장 규칙, 주문 가드, 체결 판정, 검증 통계의 정본은 `krx-quant-core`다(`docs/guide.md` "공통 코어 의존성" 표). 여기에 사본을 두지
   않는다. daytrade-it과 겹치는 새 로직은 코어로 보낸다. 코어를 올릴 때는 `pyproject.toml` 핀을 바꾸고 `uv lock`을 한 다음
   전체 테스트를 돌린다.
 - 계좌에 묶인 것(보유 종목 차단 목록 — 환경변수 `SCALP_HELD_STOCK_CODES`, 쉼표 구분 6자리 코드, 레포 밖 `~/.config/scalp-it/held.env`; 비면 클라이언트 생성 거부)과 주문 HTTP 전송(`KiwoomOrderClient`)은 이 레포에 남긴다.

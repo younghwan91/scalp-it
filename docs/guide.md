@@ -108,7 +108,7 @@ flowchart TD
 `scripts/db_guard.sh`(장중 DB 컨테이너 헬스가드)는 크론에서 제외되어 있다.
 
 **키움 App key 1개 = WebSocket 세션 1개.** 그래서 `scalp-tick-collect` 를 따로 띄우지 않고
-짝꿍 감지기가 수집을 겸한다(45종목). 두 프로세스를 동시에 띄우면 서로 kick 해 틱이 유실된다.
+짝꿍 감지기가 수집을 겸한다. 두 프로세스를 동시에 띄우면 서로 kick 해 틱이 유실된다.
 
 ## DB 의존성 (주의)
 
@@ -119,7 +119,7 @@ flowchart TD
 ## 공통 코어 의존성 (krx-quant-core)
 
 시장 규칙·주문 가드처럼 **시장에만 묶인 로직은 이 레포에 사본을 두지 않고**
-[krx-quant-core](https://github.com/younghwan91/krx-quant-core) (v0.7.0, `pyproject.toml` 에 핀)에서
+[krx-quant-core](https://github.com/younghwan91/krx-quant-core) (버전은 `pyproject.toml` 에 핀)에서
 가져온다. daytrade-it·swing-it 과 같은 함수를 봐야 백테스트·실시간·다른 레포의 판정이 어긋나지 않는다.
 
 | scalp-it 이름 (그대로 import 가능) | 코어 정본 |
@@ -167,11 +167,11 @@ scalp-it/
 
 - **선택 환경변수**: `KIWOOM_APP_KEY_2`/`KIWOOM_APP_SECRET_2`(두 번째 WS 세션으로 구독 정원 2배), `PAIR_ALERT_DISCORD_WEBHOOK`(알림), `SCALP_QUOTE_EVENTS=0`(호가 이벤트 수집 끔). 전체 표는 [ARCHITECTURE.md §5.4](../ARCHITECTURE.md#54-환경변수)에 있습니다.
 
-**장중 실시간** — 아래 명령은 실 API를 호출하고 라이브 DB에 씁니다. cron이 이미 실행하므로 수동 실행은 App key 세션 충돌이 없을 때만 사용합니다.
+**장중 실시간** — 아래 명령은 실 API를 호출하고 라이브 DB에 씁니다. cron이 이미 실행하므로 장중(평일 08:30~18:30)에는 손으로 실행하지 않습니다. 수집 데몬은 키 하나의 정원이 33종목이라, 그보다 많이 주면 같은 키로 연결을 둘 열어 서로 끊습니다.
 
 ```bash
 uv run --extra pg scalp-pair-detect --live --live-order --duration 09:00-15:20   # 짝꿍 감지기 (--confirm-real 없으면 dry-run)
-uv run scalp-tick-collect --auto 45 --duration 08:50-15:40                        # 틱·호가 수집 데몬 (0B/0D)
+uv run scalp-tick-collect --auto 33 --duration 08:50-15:40                        # 틱·호가 수집 데몬 (0B/0D)
 uv run scalp-tick-health --minutes 20                                             # 수집 헬스체크 (읽기 전용)
 ```
 
@@ -189,7 +189,7 @@ uv run scalp-tick-health --minutes 20                                           
 
 크론 전체 시각표는 [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-평일-크론-타임라인), 정본은 [`deploy/crontab.simnode`](../deploy/crontab.simnode)입니다.
 
-**배치 · 검증**
+**배치 · 검증** — 앞의 두 명령은 키움을 쓰므로 장중(평일 08:30~18:30)에 손으로 실행하지 않습니다. 라이브와 같은 App key를 씁니다.
 
 ```bash
 uv run scalp-theme-snapshot --sleep 0.3                      # 키움 테마 소속 오늘 스냅샷

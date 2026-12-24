@@ -6,8 +6,8 @@
 
 예시::
 
-    # 장전 08:50 기동, 15:40 종료. 전일 이벤트 후보 80종목 자동 선정.
-    scalp-tick-collect --auto 80 --duration 08:50-15:40
+    # 장전 08:50 기동, 15:40 종료. 전일 이벤트 후보 33종목(키 하나의 정원) 자동 선정.
+    scalp-tick-collect --auto 33 --duration 08:50-15:40
 
     # 특정 종목만
     scalp-tick-collect --codes 005930,000660 --duration 09:00-15:30
