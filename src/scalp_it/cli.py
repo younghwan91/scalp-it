@@ -42,7 +42,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default="results/baseline.json")
     args = parser.parse_args(argv)
 
-    conn = connect(args.db)
+    try:
+        conn = connect(args.db)
+    except ValueError as exc:          # DSN 미설정
+        print(str(exc), file=sys.stderr)
+        return 1
     prices = load_prices(conn, args.start, args.end)
     supply = load_supply_demand(conn, args.start, args.end)
     print(f"가격 {len(prices):,} 행 · 수급 {len(supply):,} 행", file=sys.stderr)

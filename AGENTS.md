@@ -48,7 +48,7 @@
 ## 명령
 ```bash
 uv sync --all-extras                  # uv sync는 안 준 extra를 지운다. --extra dev만 주면 numba(features)가 빠진다
-uv run pytest -q                      # 약 1,600개, 45초. CI(.github/workflows/ci.yml)도 push·PR마다 돌리지만 푸시 전에 직접 돌린다
+uv run pytest -q                      # 약 2,200개, 1~2분. CI(.github/workflows/ci.yml)도 push·PR마다 돌리지만 푸시 전에 직접 돌린다
 uv run ruff check <바꾼 파일>          # 레포 전체에는 기존 위반이 수백 건 있다. 대량 자동 수정 금지
 uv run --with mypy==1.15.0 mypy        # 타입 검사. 대상은 pyproject [tool.mypy] files 허용 목록
 uvx pre-commit@4.2.0 run --from-ref origin/develop --to-ref HEAD  # 바뀐 파일 위생 검사. core.hooksPath 때문에 `pre-commit install` 은 안 된다

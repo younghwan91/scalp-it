@@ -1,4 +1,4 @@
-"""``scalp-pair-detect`` — 짝꿍 실시간 감지·알림기 (등록 쌍만 감시, 주문은 사람이).
+"""``scalp-pair-detect`` — 짝꿍 실시간 감지·수집기 (기본 dry-run).
 
 세 모드:
 
@@ -2178,7 +2178,8 @@ def _parse_deadline(spec: str | None) -> datetime | None:
 # --------------------------------------------------------------------- 파서
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="짝꿍 실시간 감지·알림기 (등록 쌍만, 주문은 사람이)")
+    p = argparse.ArgumentParser(description="짝꿍 실시간 감지·수집기. 기본은 주문 없음(dry-run)이고, "
+                    "--live-order 와 --confirm-real 을 둘 다 줄 때만 실주문을 낸다")
     src = p.add_mutually_exclusive_group()
     src.add_argument("--pairs", default=None,
                      help="'대장:후속,대장:후속' 인라인 쌍 (워치리스트보다 우선)")
