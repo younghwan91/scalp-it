@@ -42,6 +42,33 @@ def test_ts_key_reads_only_str_datetime_shapes():
         assert ts_key(s) == s
 
 
+def test_pg_write_sends_every_row_once(monkeypatch):
+    """PG 없이도 도는 하한 — 최근 행과 옛 행이 갈라져도 합치면 전부다."""
+    import psycopg2.extras
+
+    from scalp_it.intraday.store import pg_write
+
+    fast: list = []
+    monkeypatch.setattr(psycopg2.extras, "execute_values",
+                        lambda _cur, _sql, rows, page_size: fast.extend(rows))
+
+    class Conn:
+        slow: list = []
+
+        def cursor(self):
+            return self
+
+        def executemany(self, _sql, rows):
+            self.slow.extend(rows)
+
+        def close(self):
+            pass
+
+    new_row, old_row = ("A", str(T), 1), ("A", str(OLD), 2)
+    pg_write(Conn(), "INSERT INTO t VALUES ", "", [new_row, old_row], ts_index=1)
+    assert (fast, Conn.slow) == ([new_row], [old_row])
+
+
 pg = pytest.mark.skipif(not DSN, reason="SCALP_IT_TEST_PG_DSN 없음")
 
 
