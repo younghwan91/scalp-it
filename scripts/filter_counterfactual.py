@@ -82,12 +82,41 @@ def _parse_notice(text: str) -> tuple | None:
     return hms, reason, leader, follower, float(entry.replace(",", "")), rt
 
 
-def load_sessions(detect_log: str) -> list[list[tuple]]:
-    """배제 통지를 `pair_detect.log` 에서 세션 단위로 읽는다 — 통지엔 날짜가 없다.
+def load_dated(alerts: str, day_from: str, day_to: str) -> tuple[list[Signal], set[tuple]]:
+    """``pair_alerts.log`` 의 배제 통지 — ``day`` 가 적혀 있어 날짜를 추정하지 않는다.
+
+    → (기간 안의 신호, 날짜가 적힌 통지 전부의 키). 키는 :func:`load_sessions` 가 같은 통지를
+    ``pair_detect.log`` 에서 다시 세지 않게 뺄 때 쓴다.
+    """
+    out: list[Signal] = []
+    keys: set[tuple] = set()
+    for line in pathlib.Path(alerts).read_text(encoding="utf-8", errors="replace").splitlines():
+        if "필터배제" not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        day = rec.get("day")
+        p = _parse_notice(str(rec.get("notice") or ""))
+        if not day or not p:
+            continue
+        keys.add(p[:5])
+        if day_from <= day <= day_to:
+            hms, reason, leader, follower, entry, rt = p
+            out.append(Signal(day, hms, leader, follower, entry, reason, rt))
+    return out, keys
+
+
+def load_sessions(detect_log: str, dated: set[tuple] = frozenset()) -> list[list[tuple]]:
+    """``day`` 가 안 적힌 옛 배제 통지를 `pair_detect.log` 에서 세션 단위로 읽는다 — 통지엔 날짜가 없다.
 
     `# 시황 — 날짜` 머리말은 stdout(블록 버퍼)이고 통지는 stderr 라 파일 안에서
     순서가 섞여 날짜 표지로 못 쓴다. 대신 통지 시각이 거꾸로 가는 곳을 세션 경계로
     잡고, 각 세션의 날짜는 :func:`date_sessions` 가 틱 DB 와 대조해 정한다.
+
+    ``dated``(:func:`load_dated` 의 키)에 있는 통지는 건너뛴다. 다음 날 첫 통지가 전날 마지막
+    통지보다 늦으면 이틀이 한 세션으로 붙어 하루치가 엉뚱한 날의 틱에 얹혔다(11-18~25 세 번).
     """
     sessions: list[list[tuple]] = []
     cur: list[tuple] = []
@@ -96,7 +125,7 @@ def load_sessions(detect_log: str) -> list[list[tuple]]:
         if "필터배제" not in line:
             continue
         p = _parse_notice(line)
-        if not p:
+        if not p or p[:5] in dated:
             continue
         hms = p[0]
         if prev is not None and hms < prev:
@@ -288,8 +317,9 @@ def main(argv: list[str] | None = None) -> int:
     from scalp_it.intraday.store import connect
 
     conn = connect()
-    sessions = load_sessions(args.detect_log)
-    signals = (date_sessions(conn, sessions, args.day_from, args.day_to, {})
+    dated, keys = load_dated(args.alerts, args.day_from, args.day_to)
+    sessions = load_sessions(args.detect_log, keys)
+    signals = (date_sessions(conn, sessions, args.day_from, args.day_to, {}) + dated
                + load_passed(args.alerts, args.day_from, args.day_to))
     if not signals:
         print("신호 없음")

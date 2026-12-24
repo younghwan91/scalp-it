@@ -535,30 +535,14 @@ def _report_dropped(dropped: Sequence[str], broken: Sequence[Any], *,
           file=sys.stderr, flush=True)
 
 
-def _advance_cursor(rows: list[tuple[str, str, str]], take: list[str],
-                    defer: list[str], cursor: str | None) -> str | None:
-    """이번에 처리한 데까지만 커서를 민다.
+def _mark_seen(seen: set[str], rows: list[tuple[str, str, str]], defer: list[str]) -> None:
+    """이번에 처리한 공시를 본 것으로 적는다.
 
-    상한에 걸려 미룬 종목(``defer``)이 있으면 그 종목의 **첫 공시 직전**까지만
-    전진시킨다 — 끝까지 밀면 다음 사이클에 후보로 다시 안 올라와 영영 놓친다.
+    상한에 걸려 미룬 종목(``defer``)의 공시는 빼 둔다 — 적으면 다음 사이클에 후보로
+    다시 안 올라와 영영 놓친다.
     """
-    if not defer:
-        return rows[-1][0] if rows else cursor
     deferred = set(defer)
-    for rcept, code, _mtype in rows:
-        if code in deferred:
-            return cursor if rcept == rows[0][0] else _prev_rcept(rows, rcept)
-    return rows[-1][0]
-
-
-def _prev_rcept(rows: list[tuple[str, str, str]], rcept: str) -> str:
-    """``rcept`` 바로 앞 접수번호(없으면 그대로)."""
-    prev = rcept
-    for r, _c, _m in rows:
-        if r == rcept:
-            return prev
-        prev = r
-    return prev
+    seen.update(rcept for rcept, code, _mtype in rows if code not in deferred)
 
 
 def _breaking_meta(args: argparse.Namespace, codes: list[str],
@@ -1100,32 +1084,29 @@ async def _watch_breaking_materials(
 
     뉴스가 아니라 공시를 쓰는 이유는 재료 판정과 같다(크롤러 금지 정책,
     docs/research/manju/17). DART 는 장중에도 계속 접수되므로 주기적으로 새로
-    수집하고, 접수번호를 커서로 써서 **새로 들어온 것만** 본다.
+    수집하고, 본 접수번호를 기억해 **새로 들어온 것만** 본다.
     """
     import asyncio
 
     from .universe import breaking_materials, fetch_new_disclosures
 
     day = date.today()  # noqa: DTZ011 — KST naive, 프로젝트 표준
-    cursor: str | None = None
-    # 시작 시점의 접수번호를 커서로 잡아 **장 시작 전 공시는 건너뛴다**(그건 장전
+    # 시작 시점에 이미 있던 접수번호를 본 것으로 쳐 **장 시작 전 공시는 건너뛴다**(그건 장전
     # 유니버스 선정에 이미 반영됐다). 여기서 보는 건 '장중에 새로 뜬 것'뿐이다.
-    seed = fetch_new_disclosures(args.dart_db, day=day)
-    if seed:
-        cursor = seed[-1][0]
+    seen = {rcept for rcept, _c, _m in fetch_new_disclosures(args.dart_db, day=day)}
     while True:
         await asyncio.sleep(max(_BREAKING_MIN_INTERVAL_S, args.breaking_interval))
         try:
-            rows = fetch_new_disclosures(args.dart_db, day=day, after_rcept=cursor)
+            rows = fetch_new_disclosures(args.dart_db, day=day, seen=seen)
             if not rows:
                 continue
             codes = breaking_materials([(c, m) for _, c, m in rows],
                                        min_weight=args.breaking_min_weight)
             fresh = _not_watched(codes, detector, collector)
             take, defer = fresh[:args.breaking_max], fresh[args.breaking_max:]
-            # 커서는 **이번에 실제로 처리한 데까지만** 전진시킨다. 먼저 끝까지 밀면
+            # **이번에 실제로 처리한 것만** 본 것으로 적는다. 전부 적으면
             # 상한(breaking_max)에 걸려 못 붙인 종목이 영영 후보에 다시 안 오른다.
-            cursor = _advance_cursor(rows, take, defer, cursor)
+            _mark_seen(seen, rows, defer)
             if not take:
                 continue
             added, rejected = await collector.add_codes(take)

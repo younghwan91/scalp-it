@@ -45,7 +45,7 @@ from __future__ import annotations
 import math
 import sys
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from itertools import pairwise
@@ -866,11 +866,13 @@ def breaking_materials(rows: Iterable[tuple[str, str]], *,
 
 
 def fetch_new_disclosures(db_path: str, *, day: date | str,
-                          after_rcept: str | None = None) -> list[tuple[str, str, str]]:
-    """그날 공시 중 ``after_rcept`` 이후 접수분 → ``(접수번호, 코드, 재료유형)``.
+                          seen: Collection[str] = ()) -> list[tuple[str, str, str]]:
+    """그날 공시 중 ``seen`` 에 없는 접수분 → ``(접수번호, 코드, 재료유형)``.
 
-    접수번호는 시간순으로 증가하므로 커서로 쓴다. 장중에 주기적으로 불러 **새로 들어온
-    것만** 가져오는 용도다(만쥬 §6). 파일이 없거나 읽기 실패면 빈 리스트 — 재료를
+    **접수번호의 최댓값을 커서로 쓰지 않는다.** 하루 안에서도 번호 대역이 접수 창구마다
+    갈린다(``…000248``·``…800315``·``…900010``). 9번대가 하나 들어온 뒤로는 그보다 작은 번호의
+    새 공시가 전부 "이미 본 것"이 됐다. 장중에 주기적으로 불러 **새로 들어온 것만** 가져오는
+    용도다(만쥬 §6). 파일이 없거나 읽기 실패면 빈 리스트 — 재료를
     못 읽는다고 감지기를 죽이지는 않는다.
     """
     import sqlite3
@@ -881,15 +883,11 @@ def fetch_new_disclosures(db_path: str, *, day: date | str,
     d = (day if isinstance(day, str) else day.isoformat()).replace("-", "")
     sql = ("select rcept_no, code, material_type from disclosures "
            "where rcept_dt = ? and code is not null")
-    params: list[Any] = [d]
-    if after_rcept:
-        sql += " and rcept_no > ?"
-        params.append(after_rcept)
     sql += " order by rcept_no"
     try:
         with sqlite3.connect(f"file:{p}?mode=ro", uri=True) as conn:
             return [(str(a), str(b), str(c)) for a, b, c in
-                    conn.execute(sql, params).fetchall()]
+                    conn.execute(sql, [d]).fetchall() if str(a) not in seen]
     except sqlite3.Error:
         return []
 
