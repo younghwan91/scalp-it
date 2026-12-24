@@ -1268,6 +1268,12 @@ def build_order_executor(
         print(f"[주문] 보유 종목 차단 목록 없음 → 주문 실행기 비활성(fail-closed): {exc}",
               file=sys.stderr, flush=True)
         return None
+    # 불타기까지 다 붙은 수량을 한 번에 팔 수 있어야 한다. 하드캡을 넘으면 청산이 통째로 거부된다.
+    peak = args.qty + len(args.pyramid_arm or ()) * args.pyramid_add_qty
+    if peak > guard.max_qty_hard_cap:
+        print(f"[주문] 불타기까지 최대 {peak}주인데 주문 하드캡이 {guard.max_qty_hard_cap}주다 → "
+              "청산할 수 없는 수량이라 주문 실행기 비활성(fail-closed)", file=sys.stderr, flush=True)
+        return None
     if client is not None:
         # 주입된 클라이언트 — 인증·계좌조회를 건너뛴다(배선 스모크 테스트용).
         held = ()
@@ -1363,6 +1369,15 @@ def _connect_order_client(args: argparse.Namespace, guard: Any) -> tuple[Any, An
     try:
         client.account_number()
         held = client.refresh_blocklist_from_account()
+        today = date.today()  # noqa: DTZ011 — KST naive
+        n = client.restore_order_counts(log.passed_codes(today, live=args.confirm_real))
+        if n:
+            print(f"# 재시작 — 오늘 낸 주문 {n}건을 횟수 상한에 다시 셌다", file=sys.stderr, flush=True)
+    except OSError as exc:
+        # 오늘 몇 번 냈는지 모르면 상한을 지킬 수 없다.
+        print(f"[주문] 주문 로그를 못 읽었다 → 주문 실행기 비활성(fail-closed): {exc}",
+              file=sys.stderr)
+        return None, ()
     except _rest_failures() as exc:
         print(f"[주문] 계좌/잔고 조회 실패 → 안전상 주문 실행기 비활성(fail-closed): {exc}",
               file=sys.stderr)

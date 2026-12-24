@@ -16,6 +16,7 @@ swing-it(``storage.py``, 구 kr-quant)·krx-signal-engine(``quant_airflow_db_cli
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any
 
@@ -46,6 +47,10 @@ _PG_CONNECT_DEFAULTS: dict[str, int] = {
 }
 
 
+#: libpq 키워드형 DSN(``host=… password=…``)의 표지.
+_KEYWORD_DSN = re.compile(r"(?:^|\s)(?:host|hostaddr|dbname|user|password|service)\s*=")
+
+
 def _pg_connect_kwargs(target: str) -> dict[str, int]:
     """DSN 에 없는 접속 옵션만 돌려준다(psycopg2 는 kwargs 가 DSN 값을 덮어쓴다)."""
     return {k: v for k, v in _PG_CONNECT_DEFAULTS.items() if f"{k}=" not in target}
@@ -63,6 +68,9 @@ def connect(dsn: str | None = None) -> Any:
         import psycopg2  # 지연 임포트 — sqlite 전용 사용자는 설치할 필요가 없다
 
         return psycopg2.connect(target, **_pg_connect_kwargs(target))
+    if ("://" in target and not target.startswith("file:")) or _KEYWORD_DSN.search(target):
+        # sqlite 로 넘기면 비밀번호가 든 DSN 이 그대로 **파일 이름**이 된다. 값은 찍지 않는다.
+        raise ValueError("알 수 없는 DSN 형식이다. postgres:// URL 이나 sqlite 파일 경로를 쓴다.")
     return sqlite3.connect(target)
 
 

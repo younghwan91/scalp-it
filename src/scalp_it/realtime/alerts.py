@@ -171,7 +171,9 @@ class DiscordSink:
             try:
                 self._send(text)
             except Exception as exc:  # noqa: BLE001 — 전송 실패가 전송 스레드를 죽이면 안 된다
-                log_line(f"[알림] Discord 웹훅 실패: {exc}", file=sys.stderr)
+                # 예외 문구는 찍지 않는다 — 주소가 잘못되면 urllib 이 토큰이 든 URL 을 문구에 넣는다.
+                status = f" HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else ""
+                log_line(f"[알림] Discord 웹훅 실패: {type(exc).__name__}{status}", file=sys.stderr)
 
     def close(self, timeout: float | None = None) -> None:
         """남은 것을 보내고(최대 ``timeout`` 초) 전송 스레드를 멈춘다. 이후 emit 은 버린다.
