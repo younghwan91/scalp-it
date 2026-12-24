@@ -547,11 +547,20 @@ def test_collect_fill_query_ends_its_transaction(fail, close_conn):
     from scalp_it import cli_pair_detect as C
 
     conn, bus = _FillConn(fail=fail), _Bus()
-    args = SimpleNamespace(collect_fill_pool=10)
-    asyncio.run(C._watch_collect_fill(None, None, bus, args, conn, close_conn=close_conn))
+    args = SimpleNamespace(collect_fill_pool=10, collect_fill_interval=60, collect_fill_ttl=600.0,
+                           collect_reserve=0)
+    collector = SimpleNamespace(subscribed_codes=[], code_capacity=0)
+
+    async def first_cycle():
+        # 후보가 없어도 채움 루프는 계속 돈다 — 조회 트랜잭션은 루프가 도는 **동안** 이미 끝나 있어야 한다
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(C._watch_collect_fill(
+                collector, SimpleNamespace(codes=set()), bus, args, conn, close_conn=close_conn), 0.1)
+
+    asyncio.run(first_cycle())
     assert conn.commits == 1, "조회 트랜잭션을 끝내지 않으면 세션이 장 끝까지 idle in transaction 이다"
     assert conn.closed is close_conn
-    assert bus.notes                              # 후보 0 또는 조회 실패로 비활성 — 여기서 끝난다
+    assert len(bus.notes) == 1 and bus.notes[0].startswith("[경고][수집채움]")
 
 
 def test_run_live_gives_collect_fill_its_own_short_lived_connection():

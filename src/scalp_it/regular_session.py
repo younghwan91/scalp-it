@@ -137,6 +137,28 @@ def _latest_minute_day(conn: Any, day: date) -> date | None:
     return _day(str(rows[0][0])[:10]) if rows and rows[0][0] else None
 
 
+def minute_bars_gap(conn: Any, day: date | str) -> str | None:
+    """``day`` 의 기준가를 못 구할 이유. 직전 거래일 분봉이 마감까지 있으면 None.
+
+    개장 전 점검용이다. 직전 거래일을 일봉으로 알아내므로, 일봉도 같은 날 비면 모른다.
+    """
+    d = _day(day)
+    ph = _ph(conn)
+    rows = _fetch(conn, f"select max(date) from daily_bars where date < {ph}", [str(d)])
+    if not rows or not rows[0][0]:
+        return "일봉이 없다"
+    daily = _day(rows[0][0])
+    minute = _latest_minute_day(conn, d)
+    if minute is None or minute < daily:
+        return f"직전 거래일 {daily} 분봉이 없다(최신 {minute})"
+    last = _fetch(conn, f"select max(ts) from minute_bars where ts >= {ph} and ts < {ph}",
+                  [str(minute), str(d)])
+    if not last or not last[0][0]:
+        return f"{minute} 분봉을 읽지 못했다"
+    hhmm = str(last[0][0])[11:16]
+    return None if hhmm >= "15:19" else f"{minute} 분봉이 {hhmm} 에서 끊겼다"
+
+
 def previous_session(conn: Any, day: date | str) -> date | None:
     """``day`` **미만**의 가장 최근 거래일. 장 전에는 그날 행이 없어도 된다.
 

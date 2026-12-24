@@ -987,13 +987,17 @@ async def _watch_collect_fill(
         # 섞여 순위가 조금 흔들리지만, 이건 틱 수집 후보 풀(넉넉한 상위 N)이라 정규장 재집계
         # (분봉 ~1,400종목만 덮음)로 바꾸면 분봉 밖 종목이 풀에서 아예 빠진다.
         cur.execute(
-            "select code from daily_bars where date = (select max(date) from daily_bars)"
+            f"select code from daily_bars where date = (select max(date) from daily_bars where date < {ph})"
             f" and trade_value > 0 order by trade_value desc limit {ph}",
-            (args.collect_fill_pool,))
+            # 오늘은 뺀다 — 장 전에 거래대금 0 짜리 오늘 행이 먼저 들어온 8일(12-08~18) 동안 후보가
+            # 0 이 되어 채움이 하루 종일 꺼졌고, DB 와 무관한 고정 ETF 까지 같이 빠졌다.
+            (str(date.today()), args.collect_fill_pool))  # noqa: DTZ011 — KST naive
         pool = [r[0] for r in cur.fetchall()]
+        if not pool:
+            bus.notice("[경고][수집채움] 전일 거래대금 후보 0종목 — 고정·등락률 상위 종목만 채운다")
     except Exception as exc:  # noqa: BLE001 — 수집 채움 실패로 매매를 죽이지 않는다
-        bus.notice(f"[수집채움] 후보 조회 실패 → 비활성: {exc}")
-        return
+        pool = []
+        bus.notice(f"[경고][수집채움] 후보 조회 실패 — 고정·등락률 상위 종목만 채운다: {exc}")
     finally:
         # 읽기 트랜잭션을 바로 끝낸다(#25 리뷰). psycopg2 는 SELECT 에도 트랜잭션을 열어서, 안 끝내면 세션이
         # 장 끝까지 "idle in transaction" 으로 남아 vacuum 을 막고 daily_bars 에 락을 쥔다. 이 커넥션은 시작할
@@ -1003,9 +1007,6 @@ async def _watch_collect_fill(
         if close_conn:
             with contextlib.suppress(Exception):
                 conn.close()
-    if not pool:
-        bus.notice("[수집채움] 후보 0종목 → 비활성")
-        return
     # 수집이 붙인 종목 → 마지막으로 순위에 보인 시각. **호출부와 공유한다** —
     # 대장스캔·돌발재료가 자리가 없을 때 이 목록에서 뺏어 간다(_preempt_collect_slots).
     if taken is None:
@@ -1998,10 +1999,14 @@ def _build_rl_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any, s
             cur = conn.cursor()
             n = int(getattr(args, "rl_codes", 8) or 8)
             # 상위 N 순위만 쓴다 — 애프터마켓 거래대금이 섞여도(2026-09-14~) 상위권 구성은 거의 같다.
-            cur.execute("select code from daily_bars where date = (select max(date) from daily_bars) "
-                        f"and trade_value > 0 order by trade_value desc limit {n}")
+            ph = _placeholder(conn)
+            cur.execute("select code from daily_bars where date = "
+                        f"(select max(date) from daily_bars where date < {ph}) "
+                        f"and trade_value > 0 order by trade_value desc limit {n}", (str(trade_date),))
             codes = {r[0] for r in cur.fetchall()}
             if not codes:
+                print("[경고][RL그림자] 전일 거래대금 순위가 비었다 — 순위와 무관한 종목으로 대신한다",
+                      file=sys.stderr, flush=True)
                 cur.execute("select code from stocks limit %s", (n,))
                 codes = {r[0] for r in cur.fetchall()}
         finally:
@@ -2098,12 +2103,19 @@ def _build_tiger_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any
 
         from .realtime.tiger_shadow import TigerShadow
 
-        prev = None
+        from .regular_session import previous_session
+
+        prev, prev_day = None, None
         pq = Path(args.tiger_prevq)
         if pq.exists():
-            prev = float(json.loads(pq.read_text(encoding="utf-8"))["q99_dstr30"])
+            doc = json.loads(pq.read_text(encoding="utf-8"))
+            prev, prev_day = float(doc["q99_dstr30"]), doc.get("day")
         conn = connect(_resolve_dsn(args.dsn))
         try:
+            expected = previous_session(conn, trade_date)
+            if prev is not None and expected is not None and prev_day != str(expected):
+                print(f"[경고][호랑이그림자] 문턱이 {prev_day} 것이다(직전 거래일 {expected}) — 17:00 prevq.py "
+                      "실패·불량일. 그대로 쓰고 기록의 prevq_day 에 남긴다", file=sys.stderr, flush=True)
             cur = conn.cursor()
             cur.execute("select code from stocks")      # 주식만(ETF 제외) — 리플레이와 같은 유니버스
             codes = {r[0] for r in cur.fetchall()}
@@ -2114,7 +2126,8 @@ def _build_tiger_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any
 
         def sink(rec: dict) -> None:
             with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"day": trade_date.isoformat(), **rec}, ensure_ascii=False) + "\n")
+                fh.write(json.dumps({"day": trade_date.isoformat(), "prevq_day": prev_day, **rec},
+                                    ensure_ascii=False) + "\n")
 
         print(f"# 호랑이그림자(86) — 전일 문턱 {prev}, 주식 {len(codes)}종목 대상", file=sys.stderr, flush=True)
         return TigerShadow(prev_quantile=prev, sink=sink), codes
@@ -2530,12 +2543,19 @@ def _main(args: argparse.Namespace) -> int:
     # 만쥬는 고정 쌍을 안 쓴다 — 그날 대장이 상한가로 가면 **그 자리에서** 같은 테마
     # 2·3등주를 짝으로 삼는다. 그래서 워치리스트가 비어도 동적 모드면 정상이다.
     # 동적 모드 성립 조건은 감지기와 같다: 유니버스와 섹터가 **둘 다** 있어야 한다.
-    if not pairs and not (uni.get("universe") and uni.get("sectors")):
-        raise SystemExit("감시할 쌍이 없다. --pairs·워치리스트 또는 유니버스를 확인하라.")
+    collect_only = not pairs and not (uni.get("universe") and uni.get("sectors"))
+    if collect_only:
+        if not args.live:
+            raise SystemExit("감시할 쌍이 없다. --pairs·워치리스트 또는 유니버스를 확인하라.")
+        # 여기서 끝내면 런처가 15:20 까지 재시작만 한다 — 전일 분봉이 빈 10-28·11-10 에 2,300여 번씩
+        # 떴다 죽으며 그날 틱을 전부 잃었다. 틱은 소급 수집이 안 되므로 소켓은 열고 채움으로 모은다.
+        print("[경고][중대] 감시할 쌍이 없다 — **수집 전용**으로 돈다(주문 실행기 끔). 전일 분봉(15:45 크론)과 "
+              "유니버스 경고를 확인할 것", file=sys.stderr, flush=True)
     detector = PairDetector(pairs, build_config(args), **uni)
     guard = build_guard(args)
     # 주문 실행기 — 리플레이(과거 재현)에선 절대 만들지 않는다.
-    executor = (None if args.replay
+    # 수집 전용일 때도 만들지 않는다 — 화이트리스트가 비면 가드가 **모든 종목**을 허용한다.
+    executor = (None if args.replay or collect_only
                 else build_order_executor(args, pairs,
                                           universe=uni.get("universe") or ()))
 
