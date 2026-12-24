@@ -113,3 +113,16 @@ def test_tiger_shadow_failures_never_reach_trading_loop(capsys):
 
     C._feed_tiger_shadow(Boom(), {"005930"}, [], [{"code": "005930", "ts": None}])
     assert "호랑이그림자" in capsys.readouterr().err
+
+
+def test_early_cancel_still_rests_for_the_whole_cancel_window():
+    """불꺼짐으로 일찍 취소해도 리플레이(engine.py: free = j + CANCEL_SECS + 1)만큼 쉰다."""
+    s, logged = _shadow()
+    _warm(s)
+    s.on_quote("100000", _t(40), bid1=9990, ask1=10000, bidqty1=10_000)
+    for k in range(40, 60):                       # 매초 신호가 나고, 43초에만 강도가 꺾인다
+        _algo_burst(s, "100000", k, strength=108.0 if k == 43 else 110.0)
+    orders = [x["sec"] for x in logged if x["event"] == "order"]
+    cancels = [x["sec"] for x in logged if x["event"] == "cancel"]
+    assert cancels[0] - orders[0] < 10            # 일찍 취소됐다
+    assert orders[1] - orders[0] == 12            # 41 + 10 + 1 초에 신호, 다음 초 주문
