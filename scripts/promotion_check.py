@@ -133,7 +133,7 @@ def main() -> int:
         token.write_text(json.dumps({"checked_at": __import__("datetime").datetime.now().isoformat(),
                                      "study": a.study}, ensure_ascii=False), encoding="utf-8")
         print("\n판정: 승격 가능 — 11개 항목 전부 통과")
-        print(f"승격 토큰 생성: {token} (이 파일이 있어야 --rl-live 가 주문을 낸다)")
+        print(f"승격 토큰 생성: {token} (--rl-live 의 주문 경로는 아직 연결되지 않았다. --confirm-real 은 짝꿍 감지기 주문이다)")
     else:
         if token.exists():
             token.unlink()

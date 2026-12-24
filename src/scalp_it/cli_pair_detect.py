@@ -2235,7 +2235,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-universe", action="store_true",
                    help="만쥬 동적 모드 끄기 — 그날 유니버스 대신 고정 워치리스트 사용")
     p.add_argument("--universe-size", type=int, default=45,
-                   help="그날 유니버스 종목 수. 단일 앱키 한도가 50이라 기본 45")
+                   help="그날 유니버스 종목 수. 앱키당 정원은 33종목(VI 를 끄면 50)이다")
     p.add_argument("--entry-ticks-up", type=int, default=0,
                    help="진입 지정가를 현재가 위 몇 호가에 낼지 (만쥬: 2~3). "
                         "0 = 매수호가에 걸고 기다린다")
@@ -2286,7 +2286,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rl-codes", type=int, default=8,
                    help="RL 그림자 대상 종목 수 — 창 커널은 종목당 1초 81ms 라 적게 잡는다")
     p.add_argument("--rl-live", action="store_true",
-                   help="RL 정책 실주문 — research/runs/<study>/PROMOTED(승격 점검 통과)가 있어야 열린다")
+                   help="RL 정책 실주문(미구현) — 실행기가 연결되지 않아 PROMOTED 가 있어도 주문은 차단된다")
     p.add_argument("--tiger-prevq", default="data/tiger86_prevq.json",
                    help="09:35 전 문턱(전일 dstr30 99%% 분위) — simnode 17:00 이 만들어 보낸다")
     p.add_argument("--collect-fill-pool", type=int, default=300,

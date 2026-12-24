@@ -26,6 +26,7 @@ repos:
       - id: check-added-large-files
         # --enforce-all: CI 에서는 스테이징이 없어서 이게 없으면 아무것도 안 본다.
         args: [--maxkb=1024, --enforce-all]
+        exclude: ^docs/process/daily-ops\.html$   # archify 가 만든 단일 파일 뷰어(약 1.2MB)
       - id: detect-private-key
       - id: end-of-file-fixer
       - id: trailing-whitespace
