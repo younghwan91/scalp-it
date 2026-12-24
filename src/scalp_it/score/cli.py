@@ -70,7 +70,11 @@ def main(argv: list[str] | None = None) -> int:
         env["SWING_LLM_PROVIDER"] = args.provider
     if args.model:
         env["SWING_LLM_MODEL"] = args.model
-    provider = provider_from_env(env)
+    try:
+        provider = provider_from_env(env)
+    except ValueError as exc:          # API 키 미설정
+        print(str(exc), file=sys.stderr)
+        return 1
 
     articles = load_articles(connect_news(args.news_db), args.start, args.end)
     # 이벤트 판정은 직전 event_window 거래일 평균이 필요하다. start 부터만 읽으면

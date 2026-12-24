@@ -84,7 +84,11 @@ def main(argv: list[str] | None = None) -> int:
 
     args = build_parser().parse_args(argv)
     day = args.day or date.today().isoformat()  # noqa: DTZ011 — KST naive
-    conn = connect(args.dsn)
+    try:
+        conn = connect(args.dsn)
+    except ValueError as exc:          # DSN 미설정
+        print(str(exc), file=sys.stderr)
+        return 1
     rows = run_day(conn, day=day, market=args.market,
                    min_rates=args.min_rate, before=args.before)
     names = fetch_names(conn, sorted({c for r in rows for c in r["missed"]}))

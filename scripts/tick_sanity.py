@@ -666,7 +666,11 @@ def main(argv: list[str] | None = None) -> int:
     from scalp_it.intraday.store import connect
 
     date = _resolve_date(args.date)
-    conn = connect()
+    try:
+        conn = connect()
+    except ValueError as exc:          # DSN 미설정
+        print(str(exc), file=sys.stderr)
+        return 1
     try:
         codes = _codes_for_date(conn, date)
         if not codes:

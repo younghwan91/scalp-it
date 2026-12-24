@@ -122,8 +122,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    _require_simnode_host()
     args = build_parser().parse_args(argv)
+    try:
+        _require_simnode_host()
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     try:
         rules = parse_rules(args.rule)
     except ValueError as exc:

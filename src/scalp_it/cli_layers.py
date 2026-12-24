@@ -27,11 +27,15 @@ from .report.layers_md import render_layer_report
 from .validate.compare import compare_layers
 
 
+#: 기사 수집기는 이 레포에 없다(읽기만 한다 — adapters/news_db.py 가 기대하는 표를 적어 둔다).
+NEWS_DB_HINT = "이 레포가 만들지 않는 파일이다. 가진 기사 DB 의 경로를 --news-db 로 준다."
+
+
 class MissingPrerequisite(Exception):
     """선행 계획의 산출물이 아직 없다."""
 
 
-def require_sqlite(path, *, what: str, produced_by: str):
+def require_sqlite(path, *, what: str, produced_by: str = "", hint: str = ""):
     """sqlite 파일이 실제로 있는지 먼저 확인한다.
 
     없는 상태로 ``sqlite3.connect`` 를 부르면 ``unable to open database file``
@@ -43,7 +47,7 @@ def require_sqlite(path, *, what: str, produced_by: str):
     if not target.is_file():
         raise MissingPrerequisite(
             f"{what} — 파일이 없다: {target}\n"
-            f"  → 먼저 `{produced_by}` 를 돌려야 한다."
+            f"  → {hint or f'먼저 `{produced_by}` 를 돌려야 한다.'}"
         )
     return target
 
@@ -56,7 +60,7 @@ def _load_llm(args) -> pd.DataFrame:
     넣지 않는다. ``material_type`` 은 ``scalp-today`` 가 카드 표시용으로만 쓴다.
     """
     require_sqlite(args.llm_cache, what="LLM 피처 캐시", produced_by="scalp-score")
-    require_sqlite(args.news_db, what="뉴스 DB", produced_by="scalp-news")
+    require_sqlite(args.news_db, what="뉴스 DB", hint=NEWS_DB_HINT)
     frame = load_llm_features(
         args.llm_cache,
         news_path=args.news_db,
