@@ -93,3 +93,20 @@ def test_promote_moves_auto_entries_into_the_tracked_file(tmp_path):
     assert doc["_measure"] == "90%"  # 머리말 보존
     assert list(doc["days"]) == ["2026-09-16", "2026-11-19"]
     assert not m.AUTO.exists()
+
+
+def test_a_low_coverage_day_ends_up_on_the_list(tmp_path, monkeypatch, capsys):
+    """판정이 뒤집히면 반쪽만 수집된 날이 연구 표본에 들어간다 — main 을 실제로 돌린다."""
+    import psycopg2
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"days": {}}), encoding="utf-8")
+    m = _mod(bad)
+    cover = {"2026-10-01": 0.97, "2026-10-02": 0.52, "2026-10-28": 0.0}
+    monkeypatch.setenv("KR_QUANT_DB", "postgresql://unused")
+    monkeypatch.setattr(psycopg2, "connect", lambda *_a, **_k: None)
+    monkeypatch.setattr(m, "coverage", lambda _c, day: None if day == "2026-10-05" else {
+        "cover": cover[day], "minutes": 1, "codes": 1, "ticks": 1, "last_tick": "15:19:00"})
+    assert m.main([*cover, "2026-10-05"]) == 0
+    assert sorted(_auto_days(m)) == ["2026-10-02", "2026-10-28"]
+    assert "휴장" in capsys.readouterr().out

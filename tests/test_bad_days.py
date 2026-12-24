@@ -20,7 +20,7 @@ def test_every_entry_states_cover_and_reason():
     d = json.loads(BAD.read_text(encoding="utf-8"))["days"]
     for day, rec in d.items():
         assert len(day) == 10 and day[4] == "-", f"날짜 형식: {day}"
-        assert 0 < rec["cover"] < 1, f"{day} 분커버가 비율이 아니다"
+        assert 0 <= rec["cover"] < 1, f"{day} 분커버가 비율이 아니다"   # 0 = 장은 섰는데 틱이 없던 날
         assert rec["why"], f"{day} 이유가 없다 — 이유 없는 제외는 체리피킹이다"
 
 

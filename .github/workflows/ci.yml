@@ -86,6 +86,33 @@ jobs:
       - name: Mypy (allowlist in pyproject [tool.mypy])
         run: uv run --with mypy==1.15.0 mypy
 
+  # 틱·호가를 실제로 넣는 PG 경로. 운영과 같은 TimescaleDB 라야 압축 청크 테스트까지 돈다.
+  # 이미지 내려받기가 실패해 배포 게이트를 막지 않게 pull_request 에서만 돈다.
+  postgres:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      pg:
+        image: timescale/timescaledb:2.17.2-pg16
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --extra dev
+      - name: PG write path
+        env:
+          SCALP_IT_TEST_PG_DSN: postgresql://postgres:ci@127.0.0.1:5432/postgres
+        run: uv run pytest -q -rs tests/test_store_pg.py
+
   # .pre-commit-config.yaml 을 PR 의 바뀐 파일에만 돌린다. ruff 는 lint 잡이 보므로 여기서 건너뛴다.
   hygiene:
     if: github.event_name == 'pull_request'
