@@ -134,7 +134,8 @@ deploy/research_run.sh uv run python <학습·대규모 스크립트>  # 무거�
 
 ## Git
 - 브랜치는 git flow 다. 작업 PR(`feat/`·`fix/`·`docs/`·`chore/`)은 `develop`으로 보내 squash 머지한다. `main`은 `release/x.y.z`(머지 커밋,
-  그 뒤 `vx.y.z` 태그)와 `hotfix/`(그 뒤 `main`을 `develop`에 되머지)만 받는다. 두 브랜치 모두 ruleset("main via PR"·"develop via PR")이
+  그 뒤 `vx.y.z` 태그)와 `hotfix/`(그 뒤 `main`을 `develop`에 되머지)만 받는다. 되머지 PR 은 `main`을 머리로 쓰지 않고 `develop`에서 딴 브랜치에
+  `main`을 머지해 올린다 — PR 전용 검사가 배포할 커밋에 붙어 실패하면 07:50 게이트가 막힌다. 두 브랜치 모두 ruleset("main via PR"·"develop via PR")이
   지키고 상태 검사가 strict 라 직접 푸시는 거부된다. 라이브에 반영되는 것은 `main`뿐이다(다음 평일 07:50).
 - 커밋 신원은 레포 설정(`you@example.com`)을 그대로 쓴다. 세션 컨텍스트의 다른 이메일로 `git -c user.email=...`를
   쓰지 않는다. `.githooks/pre-commit`이 막는다(2026-08-29 사고). 새 클론에서는 `git config core.hooksPath .githooks`를 실행한다.
