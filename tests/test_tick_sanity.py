@@ -296,6 +296,15 @@ def test_kernel_forward_matches_python_loop(seed, h, kernel_calls):
     _same_bits(got, ts_mod._forward_labels_all_py(ts, price, h))
 
 
+def test_forward_max_skips_a_missing_price():
+    """NaN 체결가 뒤의 최고가를 놓치지 않는다 — 두 경로 모두 정의(``forward_label``)와 같은 값."""
+    ts, price = np.array([0, 1, 2, 3]), np.array([100.0, np.nan, 110.0, 105.0])
+    want = ts_mod.forward_label(ts, price, 0, 10)
+    for fn in (ts_mod.forward_labels_all, ts_mod._forward_labels_all_py):
+        mfe, close = fn(ts, price, 10)
+        assert (mfe[0], close[0]) == want == (pytest.approx(0.10), pytest.approx(0.05))
+
+
 @pytest.mark.parametrize("n", [0, 1, 2])
 def test_tiny_inputs_match(n, kernel_calls):
     ts, price, side, vol, stg = _random_day(1, n=max(n, 1))

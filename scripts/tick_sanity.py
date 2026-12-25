@@ -171,7 +171,7 @@ def _forward_labels_all_py(
     for i in range(n):
         hi = ts_sec[i] + horizon
         while r < n and ts_sec[r] <= hi:
-            if r > i:
+            if r > i and not np.isnan(price[r]):  # NaN 은 덱의 단조성을 깨 최고가를 놓친다
                 while dq and price[dq[-1]] <= price[r]:
                     dq.pop()
                 dq.append(r)
