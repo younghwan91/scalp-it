@@ -17,6 +17,9 @@
   닿으면 큰 경보를 남기되 포지션은 계속 감시한다 — 무감시가 최악이다.
 * **취소는 반환값을 본다.** 브로커가 취소를 거부(rc≠0)해도 어댑터는 예외를 안 던지므로
   ``OrderResult`` 를 직접 검사한다(C-2). 거부면 포지션을 버리지 않고 유지·재시도한다.
+* **응답 유실 ≠ 거부.** 매도 접수·취소의 결과를 모르면(타임아웃·5xx·취소 거부) 추측하지
+  않고 미체결·잔고를 조회해 맞춘 뒤에만 다시 보낸다(:meth:`_reconcile_sell`,
+  :meth:`_reconcile_add`). 못 맞추면 중대 경보를 낸다.
 * **마감 청산.** :meth:`flush` 는 대기 매수뿐 아니라 **체결·매도대기분도 정리**한다
   (C-3). 오버나이트로 넘어가면 다음 날 인수할 코드가 없다.
 * **국면별 비중(만쥬 §8-1).** 주문 수량에 국면 배수를 곱한다. 배수는 **주입**받는다
@@ -39,7 +42,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -57,6 +60,31 @@ if TYPE_CHECKING:
 __all__ = ["LEADER_HOLDING", "LEADER_LOST", "LivePosition", "OrderExecutor"]
 
 _EPS = 1e-9
+
+#: "그 주문은 없다"를 믿기까지 필요한 연속 조회 수. 접수·체결이 목록과 잔고에 늦게 비칠 수 있어
+#: 한 번만 보고 다시 팔면 이중 매도가 된다.
+_RECON_CONFIRM = 2
+#: 이만큼 조회해도 상태를 못 맞추면 중대 경보. 이후엔 ``_RECON_REALERT`` 번마다 다시 울린다.
+_RECON_MAX = 3
+_RECON_REALERT = 10
+#: 상태를 못 맞추는 동안 조회 간격을 두 배씩 늘리는 상한(초).
+_RECON_MAX_WAIT_S = 30.0
+
+
+def _ord_key(ord_no: str | None) -> str:
+    """주문번호 비교 키(선행 0 무시). 지연 import 이유는 :meth:`OrderExecutor._journal` 과 같다."""
+    from krx_quant_core.execution.events import normalize_ord_no
+
+    return normalize_ord_no(ord_no or "")
+
+
+@dataclass
+class _Recon:
+    """결과를 모르는 주문 하나의 대사 진행 상태."""
+
+    at: float | None = None             # 마지막 조회 시각(단조 시계). None = 아직 안 함
+    clean: int = 0                      # '주문 없음'이 연속으로 확인된 횟수
+    tries: int = 0                      # 상태를 못 맞춘 횟수
 
 
 @dataclass
@@ -87,6 +115,9 @@ class LivePosition:
     sell_deadline: datetime | None = None   # 이 시각까지 안 붙으면 취소 후 재호가
     sell_chases: int = 0                # 재호가(추격) 횟수
     chase_alerted: bool = False         # 추격 상한 경보를 이미 냈는가(중복 경보 방지)
+    # selling 인데 그 매도가 시장에 있는지 모른다(접수·취소 응답 유실) → 대사 전엔 재발주 금지
+    sell_unknown: bool = False
+    sell_recon: _Recon = field(default_factory=_Recon)
     last_price: float | None = None     # 마지막으로 본 체결가 — flush 의 청산가로 쓴다
     qty_initial: int = 0                # 진입 수량(분할 회계용). 0 이면 qty 와 같다
     partial_done: bool = False          # 1차 분할이 이미 체결됐는가
@@ -101,6 +132,7 @@ class LivePosition:
     add_price: int | None = None        # 접수한 추가매수 지정가
     add_deadline: datetime | None = None    # 이 시각까지 안 붙으면 취소
     add_base_qty: int | None = None     # live: 추가매수 접수 직전 잔고 수량(체결 판정 기준)
+    add_recon: _Recon = field(default_factory=_Recon)   # 취소가 거부된 추가매수의 대사 상태
 
 
 class OrderExecutor:
@@ -193,6 +225,11 @@ class OrderExecutor:
 
     # ----- 진입 --------------------------------------------------------------
 
+    @staticmethod
+    def _is_rejection(exc: Exception) -> bool:
+        """브로커가 **답한** 거부인가(= 주문이 없다). 타임아웃·끊김·깨진 응답·5xx 는 아니다."""
+        return isinstance(exc, KiwoomError) and " HTTP 5" not in str(exc)
+
     def _halt_if_unknown(self, code: str, exc: Exception) -> None:
         """매수 POST 가 **접수됐는지 모르는** 실패면 그날 신규 진입을 멈춘다(실주문만).
 
@@ -200,8 +237,7 @@ class OrderExecutor:
         주문이 살아 있을 수 있고, 붙으면 아무도 안 파는 주식이 된다. 자동 대사는 아직 없으므로
         더 사지 않고 사람을 부른다. HTTP 5xx 도 접수 여부를 모른다.
         """
-        rejected = isinstance(exc, KiwoomError) and " HTTP 5" not in str(exc)
-        if not self._live or rejected:
+        if not self._live or self._is_rejection(exc):
             return
         self.entries_halted = f"{code} 매수 접수 여부 불명({type(exc).__name__})"
         self._notice(f"[주문][경보][중대] {self.entries_halted} — HTS 에서 미체결·잔고를 직접 확인할 것. "
@@ -319,6 +355,8 @@ class OrderExecutor:
             reason = "재난선"
         elif ts >= pos.exit_ts:
             reason = "시간청산"
+        if reason is None and pos.qty <= 0:
+            reason = pos.exit_reason   # 보유분은 다 팔았고 추가매수 정리만 남았다
         if reason is None:
             # 전량 청산 사유가 하나도 안 걸린 뒤에만 불타기·1차 분할을 본다.
             self._maybe_pyramid(pos, ts, price)
@@ -327,8 +365,16 @@ class OrderExecutor:
         # N-1/N-2/C-1: 매도는 **접수**까지만. 접수 성공이면 selling 으로 두고 계속 틱을
         # 먹여 체결을 확인한다. 차단·거부·예외면 filled 로 남아 다음 틱에 재시도.
         # 어느 쪽이든 done 이 아니다 — history 이동은 체결 확인 뒤에만.
-        if self._clear_add(pos, ts, price, reason):
-            self._sell(pos, ts, round(price), reason)
+        return self._exit(pos, ts, price, reason)
+
+    def _exit(self, pos: LivePosition, ts: datetime, price: float, reason: str) -> bool:
+        """추가매수를 정리하고 전량 매도를 접수한다. 팔 것이 없어 포지션이 끝났으면 True."""
+        if not self._clear_add(pos, ts, price, reason):
+            return pos.status == "exited"
+        if pos.qty <= 0:
+            pos.status = "exited"
+            return True
+        self._sell(pos, ts, round(price), reason)
         return False
 
     def _advance_selling(self, pos: LivePosition, ts: datetime, price: float) -> bool:
@@ -337,23 +383,16 @@ class OrderExecutor:
         C-1: 접수만 확인하고 exited 로 찍으면 실계좌엔 1주가 남는데 시스템은 청산으로
         집계한다. 하락 중 손절 지정가는 정확히 안 붙는 구간이라 실제로 자주 일어난다.
         """
+        if pos.sell_unknown:
+            verdict = self._reconcile_sell(pos, ts)
+            if verdict == "done":
+                return self._sell_filled(pos, ts)
+            if verdict == "resend":
+                self._sell(pos, ts, round(price), pos.exit_reason, qty=pos.sell_qty)
+            return False
         chase_due = pos.sell_deadline is not None and ts >= pos.sell_deadline
         if self._check_sell_fill(pos, price, force=chase_due):
-            if 0 < pos.sell_qty < pos.qty:
-                self._journal("sell", pos.code, pos.sell_qty, pos.sell_price, ts, pos.sell_ord_no)
-                # 분할 체결 — 포지션은 **끝나지 않았다**. 잔량을 그대로 감시로 되돌린다.
-                # 잔량의 청산규칙은 **다음 틱**부터 다시 돈다(이 틱은 여기서 끝난다).
-                # 한 틱 지연을 감수하는 이유: 같은 틱에서 곧바로 전량 매도를 이어 내면
-                # 방금 취소·재호가 경로와 뒤엉켜 이중 매도 위험이 생긴다.
-                self._settle_partial(pos)
-                return False
-            pos.status = "exited"
-            self._journal("sell", pos.code, pos.qty, pos.sell_price, ts, pos.sell_ord_no)
-            self._notice(
-                f"[주문] 청산체결({pos.exit_reason}) — {pos.name}({pos.code}) "
-                f"{pos.qty}주 @ {(pos.sell_price or 0):,}"
-            )
-            return True
+            return self._sell_filled(pos, ts)
         if pos.sell_deadline is None or ts < pos.sell_deadline:
             return False
         if pos.sell_chases >= self._max_sell_chases:
@@ -371,8 +410,10 @@ class OrderExecutor:
         chase_qty = pos.sell_qty or pos.qty
         if not self._try_cancel(pos, "청산재호가", ord_no=pos.sell_ord_no, qty=chase_qty):
             # 취소 실패 — 이중 매도가 나가면 무보유 매도가 되므로 재발주하지 않는다.
-            # 다음 타임아웃에 재시도.
+            # 앞선 취소가 성사되고 응답만 잃었으면 거부가 끝없이 온다 → 다음 틱에 대사한다.
+            # 주문이 살아 있으면 다음 타임아웃에 재시도.
             pos.sell_deadline = ts + timedelta(seconds=self._unfilled_timeout)
+            pos.sell_unknown = self._live
             return False
         pos.sell_chases += 1
         new_price = round(price)
@@ -385,6 +426,182 @@ class OrderExecutor:
         pos.status = "filled"
         pos.sell_ord_no = None
         self._sell(pos, ts, new_price, pos.exit_reason, qty=chase_qty)
+        return False
+
+    def _sell_filled(self, pos: LivePosition, ts: datetime) -> bool:
+        """접수한 매도가 다 붙었다. 포지션이 끝났으면 True(분할·추가매수 잔존이면 False)."""
+        self._journal("sell", pos.code, pos.sell_qty or pos.qty, pos.sell_price, ts,
+                      pos.sell_ord_no)
+        if 0 < pos.sell_qty < pos.qty:
+            # 분할 체결 — 포지션은 **끝나지 않았다**. 잔량을 그대로 감시로 되돌린다.
+            # 잔량의 청산규칙은 **다음 틱**부터 다시 돈다(이 틱은 여기서 끝난다).
+            # 한 틱 지연을 감수하는 이유: 같은 틱에서 곧바로 전량 매도를 이어 내면
+            # 방금 취소·재호가 경로와 뒤엉켜 이중 매도 위험이 생긴다.
+            self._settle_partial(pos)
+            return False
+        self._notice(
+            f"[주문] 청산체결({pos.exit_reason}) — {pos.name}({pos.code}) "
+            f"{pos.qty}주 @ {(pos.sell_price or 0):,}"
+        )
+        if self._live and pos.add_pending_qty > 0:
+            # 취소하지 못한 추가매수를 두고 팔았다. 여기서 끝내면 뒤늦게 붙은 주식을 팔 주체가
+            # 없다 → 수량 0 으로 남겨 추가매수가 사라지거나 붙을 때까지 따라간다.
+            reason = pos.exit_reason
+            self._reset_sell(pos)
+            pos.exit_reason = reason
+            pos.qty = 0
+            pos.add_base_qty = 0
+            return False
+        pos.status = "exited"
+        return True
+
+    # ----- 응답 유실 대사 ----------------------------------------------------
+
+    def _recon_due(self, rc: _Recon) -> bool:
+        """지금 조회해도 되는가. 첫 조회는 바로, 이후 간격을 두고, 못 맞출수록 벌린다(최대 30초).
+
+        조회는 이벤트 루프를 막는 동기 HTTP 라 브로커가 죽었을 때 매 틱 두드리면 안 된다.
+        """
+        if rc.at is None:
+            return True
+        wait = self._fill_poll_interval * 2 ** min(max(0, rc.tries - 1), 10)
+        return self._clock() - rc.at >= min(_RECON_MAX_WAIT_S, wait)
+
+    def _lookup(self, code: str) -> tuple[list[dict] | None, int | None, int | None]:
+        """(미체결 주문, 보유 수량, 매매가능 수량). 실패한 항목은 None.
+
+        **미체결을 먼저** 본다 — 반대로 하면 두 조회 사이에 체결된 주문이 '주문 없음 + 아직 보유'
+        로 읽혀 다시 팔게 된다.
+        """
+        try:
+            orders = list(self._client.unfilled_orders(code))
+        except Exception:  # noqa: BLE001 — 조회 실패를 '주문 없음'으로 읽지 않는다
+            orders = None
+        try:
+            rows = [h for h in self._client.holdings(force=True) if h["code"] == code]
+            held = sum(int(h.get("qty") or 0) for h in rows)
+            sellable = (sum(int(h["sellable"]) for h in rows)
+                        if all(h.get("sellable") is not None for h in rows) else None)
+        except Exception:  # noqa: BLE001 — 위와 같다
+            return orders, None, None
+        return orders, held, sellable
+
+    def _unresolved(self, pos: LivePosition, rc: _Recon, what: str) -> None:
+        """대사로 상태를 못 맞췄다. ``_RECON_MAX`` 번째와 그 뒤 일정 횟수마다 중대 경보."""
+        rc.clean = 0
+        rc.tries += 1
+        if rc.tries == _RECON_MAX or (rc.tries > _RECON_MAX and rc.tries % _RECON_REALERT == 0):
+            self._notice(
+                f"[주문][경보][중대] {what} — {pos.name}({pos.code}) {pos.qty}주 "
+                f"({rc.tries}회 확인) · HTS 에서 미체결·잔고를 직접 확인할 것. 감시는 계속한다"
+            )
+
+    def _reconcile_sell(self, pos: LivePosition, ts: datetime, *, force: bool = False) -> str:
+        """접수 여부를 모르는 매도를 미체결·잔고로 맞춘다.
+
+        반환: ``done`` 다 팔렸다 · ``open`` 우리 주문이 살아 있어 인수했다 · ``resend`` 주문이
+        없는 게 확인돼 ``filled`` 로 되돌렸다(호출부가 ``sell_qty`` 를 다시 판다) · ``wait`` 아직
+        모른다(재발주 금지).
+        """
+        rc = pos.sell_recon
+        if not force and not self._recon_due(rc):
+            return "wait"
+        orders, held, sellable = self._lookup(pos.code)
+        rc.at = self._clock()
+        left = max(0, pos.qty - (pos.sell_qty or pos.qty))
+        if held is not None and held <= left:
+            if held == 0:
+                pos.sell_qty = pos.qty
+            pos.sell_unknown = False
+            return "done"
+
+        mine = {_ord_key(n) for n in (pos.buy_ord_no, pos.add_ord_no) if n}
+        others = [o for o in orders or [] if _ord_key(o["ord_no"]) not in mine]
+        known = _ord_key(pos.sell_ord_no) if pos.sell_ord_no else None
+        own = [o for o in others if o["ord_no"]
+               and (_ord_key(o["ord_no"]) == known or o.get("side") == "sell")]
+        if own:
+            # 우리는 매도를 한 번에 하나만 낸다. 여럿이면 가장 최근 번호가 방금 낸 것이다.
+            newest = max(own, key=lambda o: (len(_ord_key(o["ord_no"])), _ord_key(o["ord_no"])))
+            pos.sell_ord_no = newest["ord_no"]
+            pos.sell_unknown = False
+            pos.sell_recon = _Recon()
+            self._book_sold_part(pos, held, left, ts)
+            self._notice(f"[주문] 매도 주문 확인 — {pos.name}({pos.code}) "
+                         f"주문#{pos.sell_ord_no} 미체결, 이어서 관리한다")
+            return "open"
+
+        # 매수·매도를 못 가르는 주문이 있거나 매매가능 수량이 모자라면 매도가 걸려 있을 수 있다.
+        unidentified = any(o.get("side") != "buy" for o in others)
+        if (orders is None or held is None or unidentified
+                or (sellable is not None and sellable < min(held, pos.qty) - left)):
+            self._unresolved(pos, rc, "매도 접수 여부 불명, 재발주 보류")
+            if pos.sell_ord_no and rc.tries >= _RECON_MAX:
+                pos.sell_unknown = False   # 번호는 안다 → 평소의 체결확인·취소 재시도로 돌아간다
+            return "wait"
+        rc.clean += 1
+        if rc.clean < _RECON_CONFIRM:
+            return "wait"
+        self._book_sold_part(pos, held, left, ts)
+        if pos.sell_ord_no:
+            pos.sell_chases += 1       # 취소는 성사됐고 응답만 잃었다 — 이번 재발주도 추격이다
+        pos.status = "filled"
+        pos.sell_ord_no = None
+        pos.sell_unknown = False
+        self._unresolved(pos, rc, "매도 응답 유실 반복")   # 매번 유실되면 간격을 벌리고 경보한다
+        return "resend"
+
+    def _book_sold_part(self, pos: LivePosition, held: int | None, left: int,
+                        ts: datetime) -> None:
+        """대사 중 드러난 부분 체결을 수량에 반영한다(``left`` = 이 매도 뒤에 남길 수량)."""
+        if held is None or not left < held < pos.qty:
+            return
+        sold = pos.qty - held
+        self._journal("sell", pos.code, sold, pos.sell_price, ts, pos.sell_ord_no)
+        pos.qty = held
+        pos.sell_qty = held - left
+        if left:
+            pos.partial_qty += sold
+        self._notice(f"[주문] 부분체결 반영 — {pos.name}({pos.code}) 매도 {sold}주, 잔량 {held}주")
+
+    def _reconcile_add(self, pos: LivePosition, ts: datetime, reason: str) -> bool:
+        """취소가 거부된 추가매수를 미체결·잔고로 맞춘다. 매도를 내도 되면 True.
+
+        거부는 '이미 체결'일 수도, '앞선 취소가 성사되고 응답만 유실'일 수도 있다. 주문이 사라진 게
+        확인되면 실제 보유 수량으로 맞춘다. ``_RECON_MAX`` 번 안에 못 맞추면 손절을 더 붙잡지 않고
+        아는 수량만 팔게 하되, 추가매수는 지우지 않아 :meth:`_sell_filled` 뒤에도 따라간다.
+        """
+        rc = pos.add_recon
+        orders, held, _ = self._lookup(pos.code)
+        rc.at = self._clock()
+        top = pos.qty + pos.add_pending_qty
+        gone = (orders is not None and bool(pos.add_ord_no)
+                and all(_ord_key(o["ord_no"]) != _ord_key(pos.add_ord_no)
+                        for o in orders))
+        if held is not None and (gone or held >= top):
+            rc.clean += 1
+            if held >= top or rc.clean >= _RECON_CONFIRM:
+                return self._settle_add_held(pos, ts, min(held, top), reason)
+        else:
+            self._unresolved(pos, rc, "불타기 추가매수 취소 불명, 확인된 보유분만 청산")
+        return rc.tries >= _RECON_MAX and pos.qty > 0
+
+    def _settle_add_held(self, pos: LivePosition, ts: datetime, held: int, reason: str) -> bool:
+        """사라진 추가매수를 실제 보유 수량으로 정리한다. 팔 것이 남았으면 True."""
+        before, part = pos.qty, held - pos.qty
+        if part > 0:
+            self._journal("buy", pos.code, part, pos.add_price, ts, pos.add_ord_no)
+        pos.qty = held
+        self._reset_add(pos)
+        self._notice(f"[주문] 불타기 정리({reason}) — {pos.name}({pos.code}) "
+                     f"잔고 기준 {before}주 → {held}주")
+        if held > 0:
+            return True
+        pos.status = "exited"
+        pos.exit_reason = reason
+        if before > 0:
+            self._notice(f"[주문][경보][중대] 잔고 0 — {pos.name}({pos.code}) {before}주가 "
+                         f"실행기 밖에서 팔렸다 · 포지션을 닫는다, 직접 확인할 것")
         return False
 
     # ----- 분할 매도(만쥬 §5-2) ---------------------------------------------
@@ -403,9 +620,15 @@ class OrderExecutor:
         )
         # 매도 상태를 완전히 비운다. 안 비우면 잔량 청산 때 옛 주문번호로 취소를 걸거나
         # 옛 접수 수량으로 체결확인을 해 수량이 어긋난다.
+        self._reset_sell(pos)
+
+    @staticmethod
+    def _reset_sell(pos: LivePosition) -> None:
         pos.status = "filled"
         pos.exit_reason = ""
         pos.sell_ord_no = None
+        pos.sell_unknown = False
+        pos.sell_recon = _Recon()
         pos.sell_price = None
         pos.sell_qty = 0
         pos.sell_deadline = None
@@ -513,21 +736,25 @@ class OrderExecutor:
         )
         self._reset_add(pos)
 
-    def _clear_add(self, pos: LivePosition, ts: datetime, price: float, reason: str) -> bool:
+    def _clear_add(self, pos: LivePosition, ts: datetime, price: float, reason: str,
+                   *, force: bool = False) -> bool:
         """전량 청산 전에 미체결 추가매수를 정리한다. 매도를 내도 되면 True.
 
         그대로 두고 팔면 포지션은 ``exited`` 로 끝나는데 매수 주문은 살아 있다 — 나중에 붙은
         주식을 팔아 줄 주체가 없다. 먼저 체결을 보고(붙었으면 같이 판다), 아니면 취소한다.
-        취소가 거부되면 False — 포지션은 ``filled`` 로 남아 다음 틱에 같은 순서로 다시 돈다.
+        취소가 거부되면 실제 상태를 조회한다(:meth:`_reconcile_add`). 취소·조회는 함께 간격을
+        지키고, False 면 포지션은 ``filled`` 로 남아 다음 틱에 같은 순서로 다시 돈다.
         """
         if pos.add_pending_qty <= 0:
             return True
         if self._check_add_fill(pos, price, force=True):
             self._absorb_add(pos, ts)
             return True
+        if self._live and not force and not self._recon_due(pos.add_recon):
+            return pos.add_recon.tries >= _RECON_MAX and pos.qty > 0
         why = f"불타기취소({reason})"
         if not self._try_cancel(pos, why, ord_no=pos.add_ord_no, qty=pos.add_pending_qty):
-            return False
+            return self._live and self._reconcile_add(pos, ts, reason)
         self._settle_add_cancel(pos, ts, why)
         return True
 
@@ -538,6 +765,7 @@ class OrderExecutor:
         pos.add_price = None
         pos.add_deadline = None
         pos.add_base_qty = None
+        pos.add_recon = _Recon()
 
     def _held_qty(self, code: str, *, force: bool = False) -> int | None:
         """live 잔고에서 ``code`` 의 보유 수량. 조회 경로가 없거나 실패·이상 응답이면 None."""
@@ -758,6 +986,8 @@ class OrderExecutor:
         C-1: 접수 성공도 청산이 아니다 — 체결 확인 전까지 selling 으로 두고 계속 감시한다.
         N-2: 발주 거부는 어댑터에서 예외(KiwoomError)로 튄다 → 여기서 잡아 루프를
         살리고 포지션을 open 으로 유지, 다음 틱에 재시도한다.
+        접수됐는지 **모르는** 실패(타임아웃·5xx·주문번호 없는 응답)는 거부가 아니다 —
+        ``selling`` + ``sell_unknown`` 으로 두고 대사(:meth:`_reconcile_sell`) 전엔 다시 안 보낸다.
         """
         sell_qty = pos.qty if qty is None else max(1, min(int(qty), pos.qty))
         try:
@@ -765,11 +995,26 @@ class OrderExecutor:
                 pos.code, sell_qty, price, live=self._live, ref_price=price
             )
         except Exception as exc:  # noqa: BLE001 — 거부·네트워크 어떤 예외든 크래시 금지
+            if self._live and not self._is_rejection(exc):
+                self._mark_selling(pos, ts, price, reason, sell_qty, None)
+                self._notice(
+                    f"[주문][경보] 청산 매도 접수 여부 불명 — {pos.name}({pos.code}) {reason} "
+                    f"{sell_qty}주 @ {price:,}: {type(exc).__name__} {exc} · 미체결·잔고 확인 뒤 판단"
+                )
+                return True
             self._notice(
                 f"[주문][경보] 청산 매도 실패(예외) — {pos.name}({pos.code}) {reason} "
                 f"@ {price:,}: {exc} · 실포지션 무감시 방지 위해 open 유지, 다음 틱 재시도"
             )
             return False
+        if (self._live and result.submitted and not result.blocked
+                and (result.return_code is None or (result.ok and not result.ord_no))):
+            self._mark_selling(pos, ts, price, reason, sell_qty, None)
+            self._notice(
+                f"[주문][경보] 청산 매도 응답 불완전(rc={result.return_code}, 주문번호 없음) — "
+                f"{pos.name}({pos.code}) {reason} {sell_qty}주 @ {price:,} · 미체결·잔고 확인 뒤 판단"
+            )
+            return True
         if result.blocked or not result.ok:
             why = result.blocked_reason or f"rc={result.return_code}"
             self._notice(
@@ -777,18 +1022,26 @@ class OrderExecutor:
                 f"@ {price:,}: {why} · open 유지, 다음 틱 재시도"
             )
             return False
-        pos.status = "selling"
-        pos.exit_reason = reason
-        pos.sell_ord_no = result.ord_no
-        pos.sell_price = price
-        pos.sell_qty = sell_qty
-        pos.sell_deadline = ts + timedelta(seconds=self._unfilled_timeout)
+        self._mark_selling(pos, ts, price, reason, sell_qty, result.ord_no)
+        pos.sell_recon = _Recon()
         tag = f"{sell_qty}/{pos.qty}주" if sell_qty < pos.qty else f"{pos.qty}주"
         self._notice(
             f"[주문] 청산주문({reason}) — {pos.name}({pos.code}) {tag} @ {price:,} "
             f"· 체결확인 대기"
         )
         return True
+
+    def _mark_selling(self, pos: LivePosition, ts: datetime, price: int, reason: str,
+                      qty: int, ord_no: str | None) -> None:
+        """매도를 보냈다. live 인데 주문번호를 못 받았으면 접수 여부를 모르는 상태로 둔다."""
+        pos.status = "selling"
+        pos.exit_reason = reason
+        pos.sell_ord_no = ord_no
+        pos.sell_unknown = self._live and not ord_no
+        pos.sell_recon.at, pos.sell_recon.clean = None, 0
+        pos.sell_price = price
+        pos.sell_qty = qty
+        pos.sell_deadline = ts + timedelta(seconds=self._unfilled_timeout)
 
     def _try_cancel(self, pos: LivePosition, reason: str, *, ord_no: str | None = None,
                     qty: int | None = None) -> bool:
@@ -867,8 +1120,9 @@ class OrderExecutor:
                         f"[주문][경보] 대장이탈 즉시청산 보류 — {pos.name}({pos.code}): "
                         f"청산가를 모른다(틱 없음) · 다음 틱에 즉시 청산"
                     )
-                elif self._clear_add(pos, ts, pos.last_price, "대장이탈"):
-                    self._sell(pos, ts, round(pos.last_price), "대장이탈")
+                elif self._exit(pos, ts, pos.last_price, "대장이탈"):
+                    self.history.append(pos)
+                    continue
             still.append(pos)
         self.positions = still
 
@@ -913,26 +1167,39 @@ class OrderExecutor:
                     # 불타기 추가매수가 미체결로 남아 있다 — 마감청산 전에 반드시
                     # 취소해야 한다. 안 그러면 진입 매수와 같은 C-3(오버나이트 잔존
                     # 주문) 이 추가매수 쪽에서 그대로 재발한다.
-                    if not self._try_cancel(
+                    if self._try_cancel(
                         pos, "불타기마감취소", ord_no=pos.add_ord_no, qty=pos.add_pending_qty
                     ):
+                        self._settle_add_cancel(pos, now, "불타기마감취소")
+                    elif not self._live or not self._clear_add_now(pos, now):
+                        if pos.status == "exited":
+                            self._finish(pos)
+                            continue
                         self._notice(
                             f"[주문][경보] 불타기 미체결 마감취소 실패 — {pos.name}({pos.code}) "
                             f"{pos.add_pending_qty}주 @ {(pos.add_price or 0):,} · 수동 확인 필요, "
                             f"이번 flush 는 이 포지션을 건너뛴다"
                         )
                         continue
-                    self._settle_add_cancel(pos, now, "불타기마감취소")
+                if pos.qty <= 0:
+                    pos.status = "exited"
+                    self._finish(pos)
+                    continue
                 if pos.last_price is None:
                     self._notice(
                         f"[주문][경보] 마감청산 불가 — {pos.name}({pos.code}) {pos.qty}주: "
                         f"체결 후 틱을 한 번도 못 받아 청산가를 모른다 · 수동 확인 필요"
                     )
                     continue
-                self._sell(pos, now, round(pos.last_price), "마감청산")
+                self._close_out(pos, now, round(pos.last_price))
             elif pos.status == "selling":
                 # 매도가 이미 나가 있다. 마지막 가격이 접수가와 다르면 그쪽으로 재호가,
                 # 같거나 모르면 이중 매도 위험을 피해 그대로 두고 경보만 남긴다.
+                if pos.sell_unknown and not self._resolve_sell_now(pos, now):
+                    continue
+                if pos.status == "filled":     # 접수 안 됐거나 분할만 체결 → 남은 전량
+                    self._close_out(pos, now, round(pos.last_price or pos.sell_price or 0))
+                    continue
                 if pos.last_price is None or round(pos.last_price) == pos.sell_price:
                     self._notice(
                         f"[주문][경보] 마감 시점 청산 미체결 — {pos.name}({pos.code}) "
@@ -942,12 +1209,58 @@ class OrderExecutor:
                     continue
                 if not self._try_cancel(pos, "마감재호가", ord_no=pos.sell_ord_no,
                                         qty=pos.sell_qty or pos.qty):
-                    continue
+                    pos.sell_unknown = self._live
+                    if (not self._live or not self._resolve_sell_now(pos, now)
+                            or pos.status != "filled"):
+                        continue
                 pos.status = "filled"
                 pos.sell_ord_no = None
                 pos.sell_qty = 0
                 # 마감은 전량이다 — 분할 접수분만 재호가하면 잔량이 오버나이트로 넘어간다.
-                self._sell(pos, now, round(pos.last_price), "마감청산")
+                self._close_out(pos, now, round(pos.last_price))
+
+    # flush 뒤에는 틱이 없다 — 간격을 기다리지 않고 그 자리에서 정해진 횟수만 조회한다.
+
+    def _finish(self, pos: LivePosition) -> None:
+        self.positions.remove(pos)
+        self.history.append(pos)
+
+    def _clear_add_now(self, pos: LivePosition, now: datetime) -> bool:
+        """마감: 취소가 거부된 추가매수를 바로 대사한다. 매도를 내도 되면 True."""
+        price = pos.last_price or float(pos.add_price or 0)
+        for _ in range(_RECON_MAX):
+            if self._clear_add(pos, now, price, "마감청산", force=True):
+                return True
+            if pos.status == "exited":
+                return False
+        return False
+
+    def _resolve_sell_now(self, pos: LivePosition, now: datetime) -> bool:
+        """마감: 접수 여부를 모르는 매도를 바로 대사한다. 더 할 일이 남았으면 True.
+
+        True 면 ``selling``(살아 있는 주문을 인수) 또는 ``filled``(남은 전량을 팔아야 함)이다.
+        """
+        for _ in range(_RECON_MAX):
+            verdict = self._reconcile_sell(pos, now, force=True)
+            if verdict == "done":
+                if self._sell_filled(pos, now):
+                    self._finish(pos)
+                    return False
+                return pos.qty > 0
+            if verdict != "wait":
+                return True
+        self._notice(f"[주문][경보][중대] 마감 시점 매도 접수 여부 불명 — {pos.name}({pos.code}) "
+                     f"{pos.qty}주 · 재발주하지 않는다, HTS 에서 직접 확인할 것")
+        return False
+
+    def _close_out(self, pos: LivePosition, now: datetime, price: int) -> None:
+        """마감 전량 매도. 응답을 잃으면 대사하고, 접수 안 된 게 확인되면 한 번 더 낸다."""
+        self._sell(pos, now, price, "마감청산")
+        if (pos.sell_unknown and self._resolve_sell_now(pos, now)
+                and pos.status == "filled"):
+            self._sell(pos, now, price, "마감청산")
+            if pos.sell_unknown:
+                self._resolve_sell_now(pos, now)
 
     def summary(self) -> str:
         # 상태로만 센다 — 취소분이 positions 에 남아 있든 history 에 있든 결과가 같아야
