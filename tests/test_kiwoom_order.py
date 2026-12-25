@@ -380,3 +380,16 @@ def test_live_order_records_post_timing_in_log(tmp_path):
     assert c.last_timing is None
     line = json.loads((tmp_path / "orders.log").read_text().splitlines()[-1])
     assert "post_ms" not in line
+
+
+def test_unfilled_orders_reports_side_and_leaves_unknown_as_none():
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(200, json=_TOKEN_BODY)
+        return httpx.Response(200, json={"return_code": 0, "oso": [
+            {"ord_no": "1", "stk_cd": "A294570", "io_tp_nm": "-매도", "oso_qty": "1"},
+            {"ord_no": "2", "stk_cd": "A294570", "io_tp_nm": "+매수", "oso_qty": "1"},
+            {"ord_no": "3", "stk_cd": "A294570", "oso_qty": "1"}]})
+
+    rows = _client(route).unfilled_orders("294570")
+    assert [(r["ord_no"], r["side"]) for r in rows] == [("1", "sell"), ("2", "buy"), ("3", None)]

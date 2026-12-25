@@ -102,6 +102,9 @@ from krx_quant_core.execution.kiwoom_spec import (  # noqa: F401
     UNFILLED_API_ID,
     UNFILLED_ROWS_KEY,
 )
+
+# 매수·매도 판별 필드 규칙의 정본은 코어다(사본 금지). 아직 공개 이름이 없어 그대로 가져온다.
+from krx_quant_core.execution.kiwoom_broker import _side_from_row
 from krx_quant_core.market.codes import normalize_code
 
 # 환경변수 이름·읽기의 정본은 settings 다. 이름은 기존 import 경로(``kiwoom_order.HELD_CODES_ENV``)로도
@@ -694,7 +697,10 @@ class KiwoomOrderClient:
         return strip_sign(payload.get("cur_prc"))
 
     def unfilled_orders(self, code: str | None = None) -> list[dict[str, Any]]:
-        """``ka10075`` 미체결 리스트. 코드 주면 그 종목만."""
+        """``ka10075`` 미체결 리스트. 코드 주면 그 종목만.
+
+        ``side`` 는 ``buy``·``sell``, 응답으로 못 가르면 None — 호출부는 None 을 추측하지 않는다.
+        """
         payload = self._read(
             ACCOUNT_PATH, UNFILLED_API_ID,
             {"all_stk_tp": "0", "trde_tp": "0", "stex_tp": "0"}, "미체결 조회",
@@ -709,6 +715,7 @@ class KiwoomOrderClient:
             out.append({
                 "ord_no": str(row.get("ord_no") or "").strip(),
                 "code": c,
+                "side": _side_from_row(row),
                 "name": str(row.get("stk_nm") or "").strip(),
                 "unfilled_qty": strip_sign(row.get("oso_qty") or row.get("ord_remnq")),
                 "raw": dict(row),
