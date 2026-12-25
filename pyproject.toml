@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "scalp-it"
-version = "0.1.0"
+version = "0.2.0"
 description = "국장 일중 틱·호가 수집, 짝꿍 감지기(dry-run), 사전등록 단타 연구"
 readme = "README.md"
 license = "MIT"
@@ -21,7 +21,7 @@ dependencies = [
     "krx-news-client>=0.4.0",
     # 시장규칙·주문가드·체결판정·검증통계 공통 코어(scalp-it·daytrade-it·swing-it 공유)
     # [db] = psycopg v3 — 없으면 runtime.runindex 가 조용히 None 을 돌려 kqc_runs 가 영영 빈다.
-    "krx-quant-core[db]==0.10.0",
+    "krx-quant-core[db]==0.10.1",
 ]
 
 [project.optional-dependencies]

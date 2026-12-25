@@ -50,11 +50,11 @@ wheels = [
 
 [[package]]
 name = "certifi"
-version = "2026.7.22"
+version = "2026.11.20"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a3/c2/24167ea9858356b47a87a50d39908bfdb72ceeefe0041586e704e5376b3a/certifi-2026.7.22.tar.gz", hash = "sha256:741e2c3b351ddf169a738da9f2c048608ff7f2c5cc02f1ebc6b118bb090d5d55", size = 138112, upload-time = "2026-07-22T03:35:12.644Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/51/33/4cd27639502f010084bcef7a2036391dd637439901341ce1a530f36f6e51/certifi-2026.11.20.tar.gz", hash = "sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e", size = 128901, upload-time = "2026-11-20T23:37:49.522Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0b/a7/71ac2cff56fec219ed242bb11b8efb69fcc4bec75db06fb7bfe35de520e6/certifi-2026.7.22-py3-none-any.whl", hash = "sha256:62f22742b58a1a33014a2b6b706588a8d7e2a88ae7bd1a6ebe8c992928483775", size = 136983, upload-time = "2026-07-22T03:35:11.276Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl", hash = "sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f", size = 127913, upload-time = "2026-11-20T23:37:48.117Z" },
 ]
 
 [[package]]
@@ -141,15 +141,15 @@ wheels = [
 
 [[package]]
 name = "kiwoom-client"
-version = "0.4.0"
+version = "0.7.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/37/b8/3eef7303c7d24268b54924dbd0c8a5ec3c7bc9c1f93fca7e81ea08c1f466/kiwoom_client-0.4.0.tar.gz", hash = "sha256:4242212d6ec635325794f5b28fd848acd7f3d40ce0b8e2719619e6ea5490bb73", size = 268141, upload-time = "2026-09-13T06:17:09.895Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5f/6e/226c6ffe9320808418802fa9a4d135fe6ca4a7585a01580f9d1b27deeb71/kiwoom_client-0.7.1.tar.gz", hash = "sha256:27e90e7f7db0fe0ff3d68ec2575fa0c5d7a8c58a95f5b965d5b157b95e23a37a", size = 2720646, upload-time = "2026-12-20T14:41:58.59Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8b/f6/2d3bafbd753f44f79b313ed3e289612482e8b7a78e2d0b1367986be6663a/kiwoom_client-0.4.0-py3-none-any.whl", hash = "sha256:234bf1902bb0781805bdb82084ec51168847071bacb3836bcbb7b53fc5b3ad65", size = 57730, upload-time = "2026-09-13T06:17:08.668Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/ee/cb3797e9f5458a305cffeb01ca9bc4385faba959f1edfa7c08d39804022a/kiwoom_client-0.7.1-py3-none-any.whl", hash = "sha256:35eda2052450dcd2717602e084cddec4e0db1344bda3053002cb5394f14b680a", size = 556832, upload-time = "2026-12-20T14:41:57.126Z" },
 ]
 
 [[package]]
@@ -170,7 +170,7 @@ wheels = [
 
 [[package]]
 name = "krx-quant-core"
-version = "0.10.0"
+version = "0.10.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "kiwoom-client" },
@@ -178,9 +178,9 @@ dependencies = [
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pandas" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ca/77/b5dd640efbd2b62f247a65b90662f7ac57be371d31d51a3e5cb573f5b5ee/krx_quant_core-0.10.0.tar.gz", hash = "sha256:e4dbb092700ff0ec6003243d790c159006025f5c3a38f8de7b19f9451ee36ed5", size = 564381, upload-time = "2026-12-07T16:03:08.58Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cc/72/22487c715466aa1ca6350ac62af1cdb3ae11afef550aed58b41c3fdd0d04/krx_quant_core-0.10.1.tar.gz", hash = "sha256:05d58cca5a9873680a543a0b07445f523fe7b058921adbebac8ef810abacc052", size = 569885, upload-time = "2026-12-20T14:58:06.46Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/79/79/d09d6462c804b35ed5037b4394931a62988a131ff2a70fba57d12e3b7cd0/krx_quant_core-0.10.0-py3-none-any.whl", hash = "sha256:f0979b8dd4c11ffe0d3453fbb79dc61468dada2a2498a531fe7c4cdccad2be3b", size = 400584, upload-time = "2026-12-07T16:03:07.059Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/06/9dba7499b05a699ceef1e1eed1b2a02966a16d7128b6268aecd80c955d2a/krx_quant_core-0.10.1-py3-none-any.whl", hash = "sha256:cde20b00fc5976f3a29c70838552a57bec701069785a0231b851bbcb9aecf9f3", size = 399699, upload-time = "2026-12-20T14:58:04.828Z" },
 ]
 
 [package.optional-dependencies]
@@ -957,7 +957,7 @@ wheels = [
 
 [[package]]
 name = "scalp-it"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -991,7 +991,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "kiwoom-client", specifier = ">=0.4.0" },
     { name = "krx-news-client", specifier = ">=0.4.0" },
-    { name = "krx-quant-core", extras = ["db"], specifier = "==0.10.0" },
+    { name = "krx-quant-core", extras = ["db"], specifier = "==0.10.1" },
     { name = "numba", marker = "extra == 'features'", specifier = ">=0.60" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "openpyxl", specifier = ">=3.1" },

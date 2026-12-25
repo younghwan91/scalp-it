@@ -41,7 +41,10 @@ DEFAULT_NOTIONAL = 100_000.0
 
 
 def _notional(row: dict[str, Any]) -> float:
-    """로그 한 줄에서 명목금액 역산(pnl_krw = pnl × notional). 불가하면 기본값."""
+    """그 건의 명목금액. 안 적힌 옛 기록은 역산하고(pnl_krw = pnl × notional), 불가하면 기본값."""
+    if row.get("notional"):
+        # 분할 청산이면 이 줄의 손익은 잔량 몫이다(역산과 같은 뜻으로 맞춘다).
+        return float(row["notional"]) * float(row.get("remaining") or 1.0)
     pnl, krw = row.get("pnl"), row.get("pnl_krw")
     if pnl and krw is not None:
         return abs(krw / pnl)
@@ -163,10 +166,15 @@ def main() -> int:
     if not POS_LOG.exists():
         print(f"[{day}] 포지션 로그 없음")
         return 0
-    for line in POS_LOG.read_text(encoding="utf-8").splitlines():
+    broken = 0
+    for line in POS_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
-        r = json.loads(line)
+        try:
+            r = json.loads(line)
+        except ValueError:
+            broken += 1      # 쓰다가 죽은 줄 — 하나 때문에 그 뒤 모든 날의 요약이 멈추면 안 된다
+            continue
         # close(체결 후 청산) + unfilled(미체결 만료) 둘 다 모집단. 구버전 로그는
         # 미체결도 event="close" 라 status 로 한 번 더 갈라낸다.
         # 그림자(국면 차단 중 "샀으면 어땠나")는 실제 매매가 아니다 — 섞으면
@@ -176,6 +184,8 @@ def main() -> int:
             continue
         if r.get("event") in ("close", "unfilled") and str(r.get("ts", "")).startswith(day):
             rows.append(r)
+    if broken:
+        print(f"[{day}] 깨진 로그 {broken}줄 건너뜀", file=sys.stderr)
     same_day = [r for r in shadows
                 if r.get("event") in ("close", "unfilled")
                 and str(r.get("ts", "")).startswith(day)]

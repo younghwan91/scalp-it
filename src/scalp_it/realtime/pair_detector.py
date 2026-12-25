@@ -928,6 +928,21 @@ class PairDetector:
             if (ts - since).total_seconds() >= cfg.leader_stall_secs:
                 self._emit_fade(code, ts, LOST_STALL)
 
+    def _rearm_leader(self, code: str, ts: datetime) -> None:
+        """새 알림이 나가는 대장은 이탈 판정을 처음부터 다시 받는다.
+
+        ``LOST`` 는 상한가에 다시 잠길 때만 풀린다. 아침에 1호가 밀려 이탈로 찍힌 대장이
+        뒤에 다시 올라 알림을 내면, 그 포지션에는 정체·하락 이탈이 영영 오지 않았다.
+        이탈 전 상태(없음·굳힘)는 건드리지 않는다 — 이미 재고 있는 시계를 되돌리지 않는다.
+        """
+        if self._leader_state.get(code) != LEADER_LOST:
+            return
+        price = self._price_at(code, ts)
+        if price is None:
+            return
+        del self._leader_state[code]
+        self._leader_high[code] = (price, ts)
+
     def _emit_fade(self, code: str, ts: datetime, reason: str) -> None:
         """정체·하락 이탈 — 잠긴 적이 없어도 낸다(`_emit_lost` 는 잠김을 요구한다)."""
         self._leader_state[code] = LEADER_LOST
@@ -1380,6 +1395,7 @@ class PairDetector:
             return None
         if not self._tick_width_ok(pair, ts, cur, entry):
             return None
+        self._rearm_leader(pair.leader, ts)
         return Alert(
             ts=ts,
             leader=pair.leader,

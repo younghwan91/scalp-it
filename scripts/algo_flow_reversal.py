@@ -587,7 +587,7 @@ def cmd_report(ns: argparse.Namespace) -> None:
           "| 날짜 | 구분 | 전일(게이트 기준) | 당일 |", "|---|---|--:|--:|"]
     for r in reg:
         L.append(f"| {r['day']} | {'IS' if r['day'] in IS_DAYS else 'OOS'} | {r['prev_jo']:.2f}조 | "
-                 f"{'—' if r['same_jo'] is None else f'{r['same_jo']:.2f}조'} |")
+                 f"{'—' if r['same_jo'] is None else format(r['same_jo'], '.2f') + '조'} |")
     n8p = sum(r["prev_jo"] >= 8 for r in reg)
     n8s = sum(1 for r in reg if r["same_jo"] is not None and r["same_jo"] >= 8)
     n5p = sum(r["prev_jo"] >= 5 for r in reg)
@@ -637,8 +637,8 @@ def cmd_report(ns: argparse.Namespace) -> None:
                 f"| {k}{' (주)' if k == 'B-필터' else ' (보조)'} | {g['n']} | {_pct(g['mean'])} | {_pct(g['median'])} | "
                 f"{g['win'] * 100:.0f}% | [{_pct(g['ci'][0])}, {_pct(g['ci'][1])}] | {g['n_off']} | "
                 f"{_pct(g.get('off_mean'))} | {_pct(vo.get('mean_diff'))} | "
-                f"{'—' if not vo else f'{vo['p']:.3f}'} | {_pct(vn.get('null'))} | "
-                f"{'—' if not vn else f'{vn['p']:.3f}'} | {g['dsr']['prob_deflated_sharpe']:.4f} | "
+                f"{'—' if not vo else format(vo['p'], '.3f')} | {_pct(vn.get('null'))} | "
+                f"{'—' if not vn else format(vn['p'], '.3f')} | {g['dsr']['prob_deflated_sharpe']:.4f} | "
                 f"{g['dsr96']['prob_deflated_sharpe']:.4f} | {g['dsr334']['prob_deflated_sharpe']:.4f} | "
                 f"**{g['verdict']}{'' if k == 'B-필터' else '(참고)'}** |")
         g = oos["B-필터"]
@@ -656,7 +656,7 @@ def cmd_report(ns: argparse.Namespace) -> None:
     for t in trials_list():
         p = D["prevalence"]["|".join(t)]
         L.append(f"| {trial_name(t)} | {p['n']} | {p['signal'] * 100:.1f}% | {p['rand_same_code'] * 100:.1f}% | "
-                 f"{'—' if p['null_code'] is None else f'{p['null_code'] * 100:.1f}%'} |")
+                 f"{'—' if p['null_code'] is None else format(p['null_code'] * 100, '.1f') + '%'} |")
     L += ["", "원시값 분위(50/75/90) — burst_cnt(한 초 최대 매수 체결 수), p2_count(비슷한 수량 반복 건수):", "",
           "| 역할·조합 | 후보 burst | 무작위 burst | 후보 p2 | 무작위 p2 |", "|---|---|---|---|---|"]
     for k, v in D["dist"].items():

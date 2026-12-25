@@ -6,7 +6,10 @@
 
 **수집 슬롯은 감지기에 등록하지 않는다** — 신호도 주문도 만들지 않고 저장만 한다.
 """
-from scalp_it.realtime.collect_fill import plan_fill
+import asyncio
+
+from scalp_it.cli_pair_detect import _preempt_collect_slots
+from scalp_it.realtime.collect_fill import plan_fill, plan_preemption
 
 
 def test_fills_the_room_left_by_trading():
@@ -47,7 +50,8 @@ def test_collector_reports_live_subscription_and_capacity():
     c._types = ["0B", "0D"]
     c._reg_limit = 100
     c._live_ws = {}
-    assert c.subscribed_codes == []
+    c._groups = [["000009"]]
+    assert c.subscribed_codes == ["000009"]           # 재연결 중 — 곧 다시 REG 할 목록이 자리를 쥔다
     assert c.code_capacity == 50                      # 100 ÷ 2
 
     c._live_ws = {1: (object(), ["000001", "000002"])}
@@ -374,7 +378,6 @@ def test_watcher_keeps_a_promoted_code_even_when_it_leaves_the_ranking(tmp_path)
 # (317330 이 60회, 178780 이 55회 두드리고 못 붙었다). `--collect-reserve 12`
 # 는 스캐너가 붙인 12종목이 아직 안 식으면 아무 소용이 없다 — 예비분은 한 번
 # 차면 다시 안 열리는 자리라서다. 저장이 매매를 밀어낸 날이었다.
-from scalp_it.realtime.collect_fill import plan_preemption
 
 
 def test_preempts_the_coldest_collection_slots_first():
@@ -405,28 +408,25 @@ def test_nothing_to_give_is_not_an_error():
 
 
 # ── 배선: 거절 → 수집 자리 선점 → 재시도 ────────────────────────────────────
-import asyncio
-
-from scalp_it.cli_pair_detect import _preempt_collect_slots
 
 
 class _FakeCollector:
     """등록 한도가 있는 소켓 흉내 — 자리가 나야 붙는다."""
 
     def __init__(self, subscribed, cap):
-        self.subscribed, self.cap = list(subscribed), cap
+        self.subscribed_codes, self.cap = list(subscribed), cap
         self.removed: list[str] = []
 
     async def remove_codes(self, codes):
         for c in codes:
-            self.subscribed.remove(c)
+            self.subscribed_codes.remove(c)
         self.removed.extend(codes)
 
     async def add_codes(self, codes):
         ok, rejected = [], []
         for c in codes:
-            if len(self.subscribed) < self.cap:
-                self.subscribed.append(c)
+            if len(self.subscribed_codes) < self.cap:
+                self.subscribed_codes.append(c)
                 ok.append(c)
             else:
                 rejected.append(c)

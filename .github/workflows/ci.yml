@@ -2,21 +2,28 @@ name: CI
 
 # 07:50 배포 게이트(`pull-all --ci-gate`)는 main 머리 커밋의 모든 check run 이
 # success·skipped·neutral 일 때만 라이브 체크아웃을 fast-forward 한다.
-# 그래서 push(main)에서 도는 잡은 main 에서 늘 초록이어야 하고(test·typecheck),
+# 그래서 push(main·develop)에서 도는 잡은 main 에서 늘 초록이어야 하고(test·typecheck),
 # 레포 전체로는 빨간 검사(lint·hygiene)는 pull_request 에서만 돌고 push 에선 skipped 다.
+# develop push 에서도 돌린다 — squash 머지로 합쳐진 결과가 깨졌는지 release PR 전에 안다.
+# uv sync 는 --locked 로 한다. 없으면 pyproject 만 고친 PR 이 초록으로 통과하고, 라이브의 첫 `uv run` 이
+# uv.lock 을 다시 써서 운영 체크아웃이 더러워진다(그다음 날부터 pull-all 이 조용히 건너뛴다).
 # 필수 상태 검사 이름(`test`, commit-identity.yml 의 `check-identity`)은 바꾸지 않는다.
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
 
 permissions:
   contents: read
 
+env:
+  # 라이브 체크아웃과 연구 venv 가 쓰는 버전. 고정하지 않으면 러너에 깔린 파이썬(2026-12 에 3.14)으로 돈다.
+  UV_PYTHON: "3.13"
+
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  # PR 은 새 푸시가 옛 실행을 취소한다. main 은 커밋마다 끝까지 돌린다(배포 게이트가 본다).
+  # PR 은 새 푸시가 옛 실행을 취소한다. main·develop 은 커밋마다 끝까지 돌린다(배포 게이트가 본다).
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -29,14 +36,14 @@ jobs:
         with:
           enable-cache: true
       - name: Install
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Forward verdicts (no keys, read-only)
         run: uv run python scripts/forward_verdicts.py
       - name: Tests
         run: uv run pytest -q
 
   # 바뀐 .py 파일만 ruff 로 본다. 레포 전체에는 기존 위반이 수백 건 있고 대량 자동 수정은 금지라,
-  # "건드린 파일은 깨끗하게"만 강제한다. push(main)에서는 돌지 않는다(skipped).
+  # "건드린 파일은 깨끗하게"만 강제한다. push(main·develop)에서는 돌지 않는다(skipped).
   lint:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -65,7 +72,7 @@ jobs:
           fi
       - name: Install
         if: steps.changed.outputs.any == 'true'
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Ruff (changed files only)
         if: steps.changed.outputs.any == 'true'
         run: xargs -d '\n' uv run ruff check < "$RUNNER_TEMP/changed_py.txt"
@@ -81,9 +88,36 @@ jobs:
         with:
           enable-cache: true
       - name: Install
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Mypy (allowlist in pyproject [tool.mypy])
         run: uv run --with mypy==1.15.0 mypy
+
+  # 틱·호가를 실제로 넣는 PG 경로. 운영과 같은 TimescaleDB 라야 압축 청크 테스트까지 돈다.
+  # 이미지 내려받기가 실패해 배포 게이트를 막지 않게 pull_request 에서만 돈다.
+  postgres:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      pg:
+        image: timescale/timescaledb:2.17.2-pg16
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked --extra dev
+      - name: PG write path
+        env:
+          SCALP_IT_TEST_PG_DSN: postgresql://postgres:ci@127.0.0.1:5432/postgres
+        run: uv run pytest -q -rs tests/test_store_pg.py
 
   # .pre-commit-config.yaml 을 PR 의 바뀐 파일에만 돌린다. ruff 는 lint 잡이 보므로 여기서 건너뛴다.
   hygiene:

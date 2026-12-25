@@ -63,6 +63,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from .pair_detector import Alert
 
 __all__ = [
+    "BLOCK_DUPLICATE",
     "BLOCK_PROGRAM_DUMP",
     "BLOCK_REGIME_ZERO",
     "KILL_CONSECUTIVE",
@@ -130,6 +132,8 @@ BLOCK_REGIME_ZERO = "regime_zero"
 #: 프로그램이 쏟아내는 장세라 신규 진입만 막는다.
 #: 킬이 아니다. 수급이 돌아오면 그 자리에서 다시 통과한다.
 BLOCK_PROGRAM_DUMP = "program_dump"
+#: 그 후속주를 이미 들고 있다(대장이 달라도). 킬이 아니다 — 청산되면 다시 받는다.
+BLOCK_DUPLICATE = "duplicate_follower"
 
 _EPS = 1e-9
 
@@ -306,6 +310,7 @@ class Position:
             "follower_name": self.follower_name,
             "alert_ts": self.alert_ts.isoformat(sep=" ", timespec="seconds"),
             "entry": round(self.eff_entry(), 4),
+            "notional": self.notional,
             "status": self.status,
             "exit_reason": self.exit_reason,
             "leader_lost": self.leader_lost,
@@ -592,6 +597,11 @@ class RiskGuard:
             return Decision(allowed=False,
                             reason=(BLOCK_PROGRAM_DUMP if self.program_dumping
                                     else BLOCK_REGIME_ZERO))
+        # 실행기(`OrderExecutor.on_signal`)는 이미 들고 있는 종목을 다시 사지 않는다. 회계도
+        # 같아야 한다 — 두 대장이 같은 후속주를 부르면 한 번의 손절이 2연패로 세어져
+        # 연속손절 킬이 걸리고, 손익도 두 배로 잡혔다.
+        if any(p.follower == alert.follower for p in self.open_positions):
+            return Decision(allowed=False, reason=BLOCK_DUPLICATE)
         if len(self.open_positions) >= self.config.max_positions:
             return Decision(allowed=False, reason="max_positions")
         # 통과 — 가상 포지션 등록
@@ -893,17 +903,64 @@ class RiskGuard:
         self.open_positions = self._flush(self.open_positions, now)
         self.shadow_positions = self._flush(self.shadow_positions, now)
 
-    def _flush(self, positions: list[Position], now: datetime) -> list[Position]:
+    def close_session(self, now: datetime) -> None:
+        """장 마감 — 청산시각 전이라도 남은 포지션을 전부 정리한다.
+
+        실행기의 ``flush`` 가 마감에 전량 청산하므로 회계도 같은 시점에 닫는다. 안 닫으면
+        마감 직전 신호와 틱이 끊긴 종목이 로그에 ``open`` 만 남고 결과가 사라진다.
+        """
+        self._observe_date(now)
+        self.open_positions = self._flush(self.open_positions, now, force=True)
+        self.shadow_positions = self._flush(self.shadow_positions, now, force=True)
+
+    def restore_day(self, records: Iterable[Mapping[str, Any]], day: date) -> int:
+        """``day`` 의 포지션 로그로 실현손익·승패·연속손절·킬을 되살린다 → 반영한 건수.
+
+        런처는 크래시마다 프로세스를 15:20 까지 다시 띄운다. 상태가 메모리에만 있으면
+        킬이 걸린 날도 재시작 한 번으로 풀려 다시 진입한다. 그림자는 회계 밖이라 건너뛴다.
+
+        수동 정지(``manual_stop``)는 되살리지 않는다 — 정지 파일이 있으면 다음 판정이
+        다시 걸고, 사용자가 파일을 지우고 재시작했다면 풀려야 한다.
+        """
+        n = 0
+        self._observe_date(datetime.combine(day, datetime.min.time()))
+        for rec in records:
+            if rec.get("shadow") or not str(rec.get("ts", "")).startswith(day.isoformat()):
+                continue
+            event = rec.get("event")
+            partial = float(rec.get("partial_pnl_krw") or 0.0)
+            if event == "partial":
+                self.killswitch.record_realized(partial, day)
+            elif event == "close" and rec.get("pnl_krw") is not None:
+                pnl = float(rec["pnl_krw"])
+                outcome = partial + pnl if rec.get("partial_reason") else pnl
+                is_loss = outcome < -_EPS
+                self.losses += is_loss
+                self.wins += not is_loss
+                self.killswitch.record_trade(pnl, on=day, is_loss=is_loss)
+            elif event == "killswitch" and rec.get("reason") not in (None, "", KILL_MANUAL):
+                if not self.killed:
+                    self.killed = True
+                    self.kill_reason = str(rec["reason"])
+            else:
+                continue
+            self._refresh_kill()
+            n += 1
+        return n
+
+    def _flush(self, positions: list[Position], now: datetime, *,
+               force: bool = False) -> list[Position]:
         still: list[Position] = []
         for pos in positions:
-            if now >= pos.exit_ts:
+            if force or now >= pos.exit_ts:
                 if pos.is_filled(pos.basis):
                     entry = pos.eff_entry()
                     # 마지막으로 **본** 가격으로 계상한다. 예전엔 entry*(1+mfe) 를 썼는데
                     # MFE 는 그 포지션이 본 최고가라, flush 를 타는 모든 건(틱 공백·장
                     # 마감)의 손익이 체계적으로 부풀려졌다.
                     px = round(pos.last_price if pos.last_price is not None else entry, 4)
-                    self._close(pos, now, px, "시간청산", filled=True)
+                    self._close(pos, now, px, "시간청산" if now >= pos.exit_ts else "마감청산",
+                                filled=True)
                 else:
                     self._close(pos, now, None, "미체결", filled=False)
             else:
@@ -942,6 +999,22 @@ class PositionLogSink:
             fh.write(line + "\n")
         if self.echo:
             print("[pos] " + line, flush=True)
+
+    def read_day(self, day: date) -> list[dict[str, Any]]:
+        """``day`` 에 쓰인 기록. 파일이 없으면 빈 목록, 깨진 줄(쓰다 죽은 꼬리)은 건너뛴다."""
+        out: list[dict[str, Any]] = []
+        try:
+            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            return out
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and str(rec.get("ts", "")).startswith(day.isoformat()):
+                out.append(rec)
+        return out
 
     def log_open(self, alert: Alert) -> None:
         self._write({

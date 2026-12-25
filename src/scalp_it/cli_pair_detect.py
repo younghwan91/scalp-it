@@ -1,4 +1,4 @@
-"""``scalp-pair-detect`` — 짝꿍 실시간 감지·알림기 (등록 쌍만 감시, 주문은 사람이).
+"""``scalp-pair-detect`` — 짝꿍 실시간 감지·수집기 (기본 dry-run).
 
 세 모드:
 
@@ -535,30 +535,14 @@ def _report_dropped(dropped: Sequence[str], broken: Sequence[Any], *,
           file=sys.stderr, flush=True)
 
 
-def _advance_cursor(rows: list[tuple[str, str, str]], take: list[str],
-                    defer: list[str], cursor: str | None) -> str | None:
-    """이번에 처리한 데까지만 커서를 민다.
+def _mark_seen(seen: set[str], rows: list[tuple[str, str, str]], defer: list[str]) -> None:
+    """이번에 처리한 공시를 본 것으로 적는다.
 
-    상한에 걸려 미룬 종목(``defer``)이 있으면 그 종목의 **첫 공시 직전**까지만
-    전진시킨다 — 끝까지 밀면 다음 사이클에 후보로 다시 안 올라와 영영 놓친다.
+    상한에 걸려 미룬 종목(``defer``)의 공시는 빼 둔다 — 적으면 다음 사이클에 후보로
+    다시 안 올라와 영영 놓친다.
     """
-    if not defer:
-        return rows[-1][0] if rows else cursor
     deferred = set(defer)
-    for rcept, code, _mtype in rows:
-        if code in deferred:
-            return cursor if rcept == rows[0][0] else _prev_rcept(rows, rcept)
-    return rows[-1][0]
-
-
-def _prev_rcept(rows: list[tuple[str, str, str]], rcept: str) -> str:
-    """``rcept`` 바로 앞 접수번호(없으면 그대로)."""
-    prev = rcept
-    for r, _c, _m in rows:
-        if r == rcept:
-            return prev
-        prev = r
-    return prev
+    seen.update(rcept for rcept, code, _mtype in rows if code not in deferred)
 
 
 def _breaking_meta(args: argparse.Namespace, codes: list[str],
@@ -724,10 +708,32 @@ async def _preempt_collect_slots(
     freed = plan_preemption(collect_taken, need=len(rejected), keep=keep)
     if not freed:
         return [], list(rejected)
-    await collector.remove_codes(freed)
-    for code in freed:
-        collect_taken.pop(code, None)
+    await _release_codes(collector, freed, collect_taken)
     return await collector.add_codes(rejected)
+
+
+async def _release_codes(collector: Any, codes: Sequence[str],
+                         registry: dict[str, float]) -> None:
+    """구독을 내리고 **실제로 내려간 것만** ``registry`` 에서 지운다.
+
+    해제가 실패하면(전송 오류·재접속 핸드셰이크 중) 그 종목은 계속 자리를 쥔다. 장부에서만
+    지우면 다시 내릴 주체가 없어 그날 내내 자리가 샌다 — 남겨 두고 다음 바퀴에 다시 시도한다.
+    """
+    await collector.remove_codes(codes)
+    still = set(collector.subscribed_codes)
+    for code in codes:
+        if code not in still:
+            registry.pop(code, None)
+
+
+def _not_watched(codes: Sequence[str], detector: PairDetector, collector: Any) -> list[str]:
+    """감지기가 모르거나 **지금 구독이 없는** 종목(순서 유지·중복 제거).
+
+    감지기 목록만 보면 안 된다. 식어서 구독을 내린 종목도 감지기에는 남아 있어, 다시
+    뜨거워져도 "이미 아는 종목"으로 걸러져 그날 다시는 붙지 못했다.
+    """
+    have = set(collector.subscribed_codes)
+    return [c for c in dict.fromkeys(codes) if c not in detector.codes or c not in have]
 
 
 async def _watch_leader_scan(
@@ -791,7 +797,7 @@ async def _watch_leader_scan(
             if not leaders:
                 continue
             now = loop.time()
-            sectors = _scan_sectors(args, [r.code for r in scanned])
+            sectors = await asyncio.to_thread(_scan_sectors, args, [r.code for r in scanned])
             # 무리는 **감지기와 같은 규칙**으로 정한다 — 실전 테마가 있으면 테마,
             # 없으면 27종 섹터. 다른 규칙이면 스캐너가 붙인 짝꿍을 감지기가 안 산다.
             groups = {c: _group_key(c, detector, sectors) for c in sectors}
@@ -806,16 +812,18 @@ async def _watch_leader_scan(
                                             rank_max=detector.config.follower_rank_max):
                     hot[fol] = now
                     want.append(fol)
-            fresh = [c for c in dict.fromkeys(want) if c not in detector.codes]
+            fresh = _not_watched(want, detector, collector)
             if not fresh:
                 continue
+            # 메타 조회는 새 접속을 열어 0.4초쯤 걸린다(DB 가 응답이 없으면 5초). 루프에서 돌리면 그동안
+            # 틱·PING·청산 판정이 전부 멈춘다. **구독 전에** 끝낸다 — 감지기는 모르는 코드의 틱을 버린다.
+            meta = await asyncio.to_thread(
+                _breaking_meta, args, fresh, scan_bases=_scan_bases(scanned))
             # 자리를 먼저 비운다 — 붙일 게 있는데 한도에 걸리면 그날 나머지 대장을
             # 영영 못 본다. 내리는 건 **이 스캐너가 붙였고 식은 것**뿐이다.
             stale = _stale_scan_codes(hot, base, guard, keep_after=now - args.leader_scan_ttl)
             if stale:
-                await collector.remove_codes(stale)
-                for c in stale:
-                    hot.pop(c, None)
+                await _release_codes(collector, stale, hot)
             added, rejected = await collector.add_codes(fresh)
             if rejected:
                 # 수집이 잡은 자리를 뺏어서라도 붙인다 — 대장을 못 보면 그날 그
@@ -829,8 +837,7 @@ async def _watch_leader_scan(
             enter = codes_to_enter(fresh, added, rejected)
             already = [c for c in enter if c not in added]
             if enter:
-                det_added = detector.add_codes(
-                    enter, **_breaking_meta(args, enter, scan_bases=_scan_bases(scanned)))
+                det_added = detector.add_codes(enter, **meta)
                 # **주문 화이트리스트도 같이 넓힌다.** 안 그러면 감지기는 신호를
                 # 내는데 주문이 전부 차단된다 — 스캔을 붙여놓고 못 사는 상태다.
                 _allow_orders(executor, det_added)
@@ -940,13 +947,14 @@ async def _watch_entry_cutoff(
     if guard is None or not args.no_entry_after.strip():
         return
     while True:
-        await asyncio.sleep(_NO_ENTRY_AFTER_POLL_S)
+        # 먼저 보고 쉰다 — 창이 지난 뒤 재시작하면 첫 대기 동안 신규 진입이 열려 있었다.
         hhmm = datetime.now().strftime("%H%M")  # noqa: DTZ005 — KST naive
         if past_cutoff(hhmm, args.no_entry_after):
             guard.set_size_multiplier(0.0)
             bus.notice(f"[오후차단] {args.no_entry_after} 경과 — 신규 진입 금지"
                        f"(만쥬: 오후 추격 매매 배제). 청산은 계속 돈다")
             return
+        await asyncio.sleep(_NO_ENTRY_AFTER_POLL_S)
 
 
 async def _watch_collect_fill(
@@ -982,13 +990,17 @@ async def _watch_collect_fill(
         # 섞여 순위가 조금 흔들리지만, 이건 틱 수집 후보 풀(넉넉한 상위 N)이라 정규장 재집계
         # (분봉 ~1,400종목만 덮음)로 바꾸면 분봉 밖 종목이 풀에서 아예 빠진다.
         cur.execute(
-            "select code from daily_bars where date = (select max(date) from daily_bars)"
+            f"select code from daily_bars where date = (select max(date) from daily_bars where date < {ph})"
             f" and trade_value > 0 order by trade_value desc limit {ph}",
-            (args.collect_fill_pool,))
+            # 오늘은 뺀다 — 장 전에 거래대금 0 짜리 오늘 행이 먼저 들어온 8일(12-08~18) 동안 후보가
+            # 0 이 되어 채움이 하루 종일 꺼졌고, DB 와 무관한 고정 ETF 까지 같이 빠졌다.
+            (str(date.today()), args.collect_fill_pool))  # noqa: DTZ011 — KST naive
         pool = [r[0] for r in cur.fetchall()]
+        if not pool:
+            bus.notice("[경고][수집채움] 전일 거래대금 후보 0종목 — 고정·등락률 상위 종목만 채운다")
     except Exception as exc:  # noqa: BLE001 — 수집 채움 실패로 매매를 죽이지 않는다
-        bus.notice(f"[수집채움] 후보 조회 실패 → 비활성: {exc}")
-        return
+        pool = []
+        bus.notice(f"[경고][수집채움] 후보 조회 실패 — 고정·등락률 상위 종목만 채운다: {exc}")
     finally:
         # 읽기 트랜잭션을 바로 끝낸다(#25 리뷰). psycopg2 는 SELECT 에도 트랜잭션을 열어서, 안 끝내면 세션이
         # 장 끝까지 "idle in transaction" 으로 남아 vacuum 을 막고 daily_bars 에 락을 쥔다. 이 커넥션은 시작할
@@ -998,9 +1010,6 @@ async def _watch_collect_fill(
         if close_conn:
             with contextlib.suppress(Exception):
                 conn.close()
-    if not pool:
-        bus.notice("[수집채움] 후보 0종목 → 비활성")
-        return
     # 수집이 붙인 종목 → 마지막으로 순위에 보인 시각. **호출부와 공유한다** —
     # 대장스캔·돌발재료가 자리가 없을 때 이 목록에서 뺏어 간다(_preempt_collect_slots).
     if taken is None:
@@ -1039,9 +1048,7 @@ async def _watch_collect_fill(
             stale = plan_evictions(taken, now=now, ttl=args.collect_fill_ttl,
                                    keep=keep)
             if stale:
-                await collector.remove_codes(stale)
-                for code in stale:
-                    taken.pop(code, None)
+                await _release_codes(collector, stale, taken)
             subscribed = collector.subscribed_codes
             # 감지기가 아는 종목은 후보에서 뺀다 — 그쪽은 매매 자리다.
             want = [c for c in fill_pool([*pins, *movers], pool)
@@ -1081,34 +1088,32 @@ async def _watch_breaking_materials(
 
     뉴스가 아니라 공시를 쓰는 이유는 재료 판정과 같다(크롤러 금지 정책,
     docs/research/manju/17). DART 는 장중에도 계속 접수되므로 주기적으로 새로
-    수집하고, 접수번호를 커서로 써서 **새로 들어온 것만** 본다.
+    수집하고, 본 접수번호를 기억해 **새로 들어온 것만** 본다.
     """
     import asyncio
 
     from .universe import breaking_materials, fetch_new_disclosures
 
     day = date.today()  # noqa: DTZ011 — KST naive, 프로젝트 표준
-    cursor: str | None = None
-    # 시작 시점의 접수번호를 커서로 잡아 **장 시작 전 공시는 건너뛴다**(그건 장전
+    # 시작 시점에 이미 있던 접수번호를 본 것으로 쳐 **장 시작 전 공시는 건너뛴다**(그건 장전
     # 유니버스 선정에 이미 반영됐다). 여기서 보는 건 '장중에 새로 뜬 것'뿐이다.
-    seed = fetch_new_disclosures(args.dart_db, day=day)
-    if seed:
-        cursor = seed[-1][0]
+    seen = {rcept for rcept, _c, _m in fetch_new_disclosures(args.dart_db, day=day)}
     while True:
         await asyncio.sleep(max(_BREAKING_MIN_INTERVAL_S, args.breaking_interval))
         try:
-            rows = fetch_new_disclosures(args.dart_db, day=day, after_rcept=cursor)
+            rows = fetch_new_disclosures(args.dart_db, day=day, seen=seen)
             if not rows:
                 continue
             codes = breaking_materials([(c, m) for _, c, m in rows],
                                        min_weight=args.breaking_min_weight)
-            fresh = [c for c in codes if c not in detector.codes]
+            fresh = _not_watched(codes, detector, collector)
             take, defer = fresh[:args.breaking_max], fresh[args.breaking_max:]
-            # 커서는 **이번에 실제로 처리한 데까지만** 전진시킨다. 먼저 끝까지 밀면
+            # **이번에 실제로 처리한 것만** 본 것으로 적는다. 전부 적으면
             # 상한(breaking_max)에 걸려 못 붙인 종목이 영영 후보에 다시 안 오른다.
-            cursor = _advance_cursor(rows, take, defer, cursor)
+            _mark_seen(seen, rows, defer)
             if not take:
                 continue
+            meta = await asyncio.to_thread(_breaking_meta, args, take)   # 구독 전에(대장스캔과 같은 이유)
             added, rejected = await collector.add_codes(take)
             if rejected:
                 # §6 의 돌발 재료는 그 순간을 놓치면 끝이다 — 수집 자리를 뺏는다.
@@ -1122,7 +1127,6 @@ async def _watch_breaking_materials(
             # 종목도 챙긴다(codes_to_enter).
             enter = codes_to_enter(take, added, rejected)
             if enter:
-                meta = _breaking_meta(args, enter)
                 det_added = detector.add_codes(enter, **meta)
                 _allow_orders(executor, det_added)
                 bus.notice(f"[돌발재료] 장중 편입 {len(det_added)}종목: "
@@ -1268,6 +1272,12 @@ def build_order_executor(
         print(f"[주문] 보유 종목 차단 목록 없음 → 주문 실행기 비활성(fail-closed): {exc}",
               file=sys.stderr, flush=True)
         return None
+    # 불타기까지 다 붙은 수량을 한 번에 팔 수 있어야 한다. 하드캡을 넘으면 청산이 통째로 거부된다.
+    peak = args.qty + len(args.pyramid_arm or ()) * args.pyramid_add_qty
+    if peak > guard.max_qty_hard_cap:
+        print(f"[주문] 불타기까지 최대 {peak}주인데 주문 하드캡이 {guard.max_qty_hard_cap}주다 → "
+              "청산할 수 없는 수량이라 주문 실행기 비활성(fail-closed)", file=sys.stderr, flush=True)
+        return None
     if client is not None:
         # 주입된 클라이언트 — 인증·계좌조회를 건너뛴다(배선 스모크 테스트용).
         held = ()
@@ -1363,6 +1373,15 @@ def _connect_order_client(args: argparse.Namespace, guard: Any) -> tuple[Any, An
     try:
         client.account_number()
         held = client.refresh_blocklist_from_account()
+        today = date.today()  # noqa: DTZ011 — KST naive
+        n = client.restore_order_counts(log.passed_codes(today, live=args.confirm_real))
+        if n:
+            print(f"# 재시작 — 오늘 낸 주문 {n}건을 횟수 상한에 다시 셌다", file=sys.stderr, flush=True)
+    except OSError as exc:
+        # 오늘 몇 번 냈는지 모르면 상한을 지킬 수 없다.
+        print(f"[주문] 주문 로그를 못 읽었다 → 주문 실행기 비활성(fail-closed): {exc}",
+              file=sys.stderr)
+        return None, ()
     except _rest_failures() as exc:
         print(f"[주문] 계좌/잔고 조회 실패 → 안전상 주문 실행기 비활성(fail-closed): {exc}",
               file=sys.stderr)
@@ -1430,6 +1449,10 @@ def build_poslog(args: argparse.Namespace, guard: RiskGuard | None) -> PositionL
     if guard is None or args.dry_run:
         return None
     poslog = PositionLogSink(args.position_log, basis=args.fill_basis)
+    today = date.today()  # noqa: DTZ011 — KST naive
+    if guard.restore_day(poslog.read_day(today), today):
+        print(f"# 재시작 — 오늘 포지션 로그에서 가드 상태 복원: {guard.status_line()}",
+              file=sys.stderr, flush=True)
     guard.attach_sink(poslog)
     return poslog
 
@@ -1499,7 +1522,7 @@ def run_realtime(args: argparse.Namespace, conn: Any, detector: PairDetector,
     finally:
         _stop_background(bus, executor)   # 예외로 빠져도 웹훅 큐를 비우고 갱신 스레드를 멈춘다
     if guard is not None:
-        guard.flush_expired(datetime.now())  # noqa: DTZ005
+        guard.close_session(datetime.now())  # noqa: DTZ005
         print(guard.status_line(), flush=True)
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
@@ -1851,6 +1874,9 @@ def run_live(args: argparse.Namespace, detector: PairDetector,
         if fill_conn is not None:
             with contextlib.suppress(Exception):
                 fill_conn.close()
+    if guard is not None:
+        guard.close_session(datetime.now())  # noqa: DTZ005
+        print(guard.status_line(), file=sys.stderr, flush=True)
     if executor is not None:
         executor.flush(datetime.now())  # noqa: DTZ005
         print(executor.summary(), file=sys.stderr, flush=True)
@@ -1976,10 +2002,14 @@ def _build_rl_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any, s
             cur = conn.cursor()
             n = int(getattr(args, "rl_codes", 8) or 8)
             # 상위 N 순위만 쓴다 — 애프터마켓 거래대금이 섞여도(2026-09-14~) 상위권 구성은 거의 같다.
-            cur.execute("select code from daily_bars where date = (select max(date) from daily_bars) "
-                        f"and trade_value > 0 order by trade_value desc limit {n}")
+            ph = _placeholder(conn)
+            cur.execute("select code from daily_bars where date = "
+                        f"(select max(date) from daily_bars where date < {ph}) "
+                        f"and trade_value > 0 order by trade_value desc limit {n}", (str(trade_date),))
             codes = {r[0] for r in cur.fetchall()}
             if not codes:
+                print("[경고][RL그림자] 전일 거래대금 순위가 비었다 — 순위와 무관한 종목으로 대신한다",
+                      file=sys.stderr, flush=True)
                 cur.execute("select code from stocks limit %s", (n,))
                 codes = {r[0] for r in cur.fetchall()}
         finally:
@@ -2076,12 +2106,19 @@ def _build_tiger_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any
 
         from .realtime.tiger_shadow import TigerShadow
 
-        prev = None
+        from .regular_session import previous_session
+
+        prev, prev_day = None, None
         pq = Path(args.tiger_prevq)
         if pq.exists():
-            prev = float(json.loads(pq.read_text(encoding="utf-8"))["q99_dstr30"])
+            doc = json.loads(pq.read_text(encoding="utf-8"))
+            prev, prev_day = float(doc["q99_dstr30"]), doc.get("day")
         conn = connect(_resolve_dsn(args.dsn))
         try:
+            expected = previous_session(conn, trade_date)
+            if prev is not None and expected is not None and prev_day != str(expected):
+                print(f"[경고][호랑이그림자] 문턱이 {prev_day} 것이다(직전 거래일 {expected}) — 17:00 prevq.py "
+                      "실패·불량일. 그대로 쓰고 기록의 prevq_day 에 남긴다", file=sys.stderr, flush=True)
             cur = conn.cursor()
             cur.execute("select code from stocks")      # 주식만(ETF 제외) — 리플레이와 같은 유니버스
             codes = {r[0] for r in cur.fetchall()}
@@ -2092,7 +2129,8 @@ def _build_tiger_shadow(args: argparse.Namespace, trade_date: date) -> tuple[Any
 
         def sink(rec: dict) -> None:
             with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"day": trade_date.isoformat(), **rec}, ensure_ascii=False) + "\n")
+                fh.write(json.dumps({"day": trade_date.isoformat(), "prevq_day": prev_day, **rec},
+                                    ensure_ascii=False) + "\n")
 
         print(f"# 호랑이그림자(86) — 전일 문턱 {prev}, 주식 {len(codes)}종목 대상", file=sys.stderr, flush=True)
         return TigerShadow(prev_quantile=prev, sink=sink), codes
@@ -2140,7 +2178,8 @@ def _parse_deadline(spec: str | None) -> datetime | None:
 # --------------------------------------------------------------------- 파서
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="짝꿍 실시간 감지·알림기 (등록 쌍만, 주문은 사람이)")
+    p = argparse.ArgumentParser(description="짝꿍 실시간 감지·수집기. 기본은 주문 없음(dry-run)이고, "
+                    "--live-order 와 --confirm-real 을 둘 다 줄 때만 실주문을 낸다")
     src = p.add_mutually_exclusive_group()
     src.add_argument("--pairs", default=None,
                      help="'대장:후속,대장:후속' 인라인 쌍 (워치리스트보다 우선)")
@@ -2200,7 +2239,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-universe", action="store_true",
                    help="만쥬 동적 모드 끄기 — 그날 유니버스 대신 고정 워치리스트 사용")
     p.add_argument("--universe-size", type=int, default=45,
-                   help="그날 유니버스 종목 수. 단일 앱키 한도가 50이라 기본 45")
+                   help="그날 유니버스 종목 수. 앱키당 정원은 33종목(VI 를 끄면 50)이다")
     p.add_argument("--entry-ticks-up", type=int, default=0,
                    help="진입 지정가를 현재가 위 몇 호가에 낼지 (만쥬: 2~3). "
                         "0 = 매수호가에 걸고 기다린다")
@@ -2236,7 +2275,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "80번: 매도세 면제 ETF 틱 수집")
     p.add_argument("--collect-pin-file", default="",
                    help="한 줄 또는 쉼표 구분 종목 파일 — --collect-pin 에 더해 고정 수집한다(저장만). "
-                        "다른 전략이 전일 마감 뒤 떨구는 목록용. 없으면 조용히 건너뛴다")
+                        "다른 전략이 전일 마감 뒤 떨구는 목록용. 없으면 경고하고 인자 목록만 쓴다")
     p.add_argument("--etf-shadow", default="",
                    help="쉼표 구분 ETF — 81번 체결강도 규칙을 소켓에서 그림자로 돌린다(주문 없음)")
     p.add_argument("--etf-shadow-log", default="data/etf81_shadow.jsonl")
@@ -2251,7 +2290,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rl-codes", type=int, default=8,
                    help="RL 그림자 대상 종목 수 — 창 커널은 종목당 1초 81ms 라 적게 잡는다")
     p.add_argument("--rl-live", action="store_true",
-                   help="RL 정책 실주문 — research/runs/<study>/PROMOTED(승격 점검 통과)가 있어야 열린다")
+                   help="RL 정책 실주문(미구현) — 실행기가 연결되지 않아 PROMOTED 가 있어도 주문은 차단된다")
     p.add_argument("--tiger-prevq", default="data/tiger86_prevq.json",
                    help="09:35 전 문턱(전일 dstr30 99%% 분위) — simnode 17:00 이 만들어 보낸다")
     p.add_argument("--collect-fill-pool", type=int, default=300,
@@ -2508,12 +2547,19 @@ def _main(args: argparse.Namespace) -> int:
     # 만쥬는 고정 쌍을 안 쓴다 — 그날 대장이 상한가로 가면 **그 자리에서** 같은 테마
     # 2·3등주를 짝으로 삼는다. 그래서 워치리스트가 비어도 동적 모드면 정상이다.
     # 동적 모드 성립 조건은 감지기와 같다: 유니버스와 섹터가 **둘 다** 있어야 한다.
-    if not pairs and not (uni.get("universe") and uni.get("sectors")):
-        raise SystemExit("감시할 쌍이 없다. --pairs·워치리스트 또는 유니버스를 확인하라.")
+    collect_only = not pairs and not (uni.get("universe") and uni.get("sectors"))
+    if collect_only:
+        if not args.live:
+            raise SystemExit("감시할 쌍이 없다. --pairs·워치리스트 또는 유니버스를 확인하라.")
+        # 여기서 끝내면 런처가 15:20 까지 재시작만 한다 — 전일 분봉이 빈 10-28·11-10 에 2,300여 번씩
+        # 떴다 죽으며 그날 틱을 전부 잃었다. 틱은 소급 수집이 안 되므로 소켓은 열고 채움으로 모은다.
+        print("[경고][중대] 감시할 쌍이 없다 — **수집 전용**으로 돈다(주문 실행기 끔). 전일 분봉(15:45 크론)과 "
+              "유니버스 경고를 확인할 것", file=sys.stderr, flush=True)
     detector = PairDetector(pairs, build_config(args), **uni)
     guard = build_guard(args)
     # 주문 실행기 — 리플레이(과거 재현)에선 절대 만들지 않는다.
-    executor = (None if args.replay
+    # 수집 전용일 때도 만들지 않는다 — 화이트리스트가 비면 가드가 **모든 종목**을 허용한다.
+    executor = (None if args.replay or collect_only
                 else build_order_executor(args, pairs,
                                           universe=uni.get("universe") or ()))
 

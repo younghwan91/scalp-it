@@ -16,7 +16,7 @@ import pandas as pd
 
 from .adapters.db import connect, load_prices, load_stock_master, load_supply_demand
 from .adapters.news_db import connect_news, load_article_cards
-from .cli_layers import MissingPrerequisite, require_sqlite
+from .cli_layers import NEWS_DB_HINT, MissingPrerequisite, require_sqlite
 from .features.llm import LLM_FEATURE_COLUMNS, load_llm_features
 from .features.news import NEWS_FEATURE_COLUMNS, load_news_features
 from .layers import LAYER_LABELS, build_layered_dataset, layer_features
@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     # 선행 산출물을 **가격을 읽기 전에** 확인한다. 570만 행을 로드한 뒤에
     # "파일이 없다"를 만나면 몇 분을 버린다.
     try:
-        require_sqlite(args.news_db, what="뉴스 DB", produced_by="scalp-news")
+        require_sqlite(args.news_db, what="뉴스 DB", hint=NEWS_DB_HINT)
         require_sqlite(args.llm_cache, what="LLM 피처 캐시", produced_by="scalp-score")
     except MissingPrerequisite as exc:
         print(f"\n{exc}\n", file=sys.stderr)

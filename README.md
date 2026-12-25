@@ -26,7 +26,7 @@
 
 ## 바로 해 보기
 
-키움 계좌·DB·API 키 없이 돌아갑니다. 커밋된 사전등록 판정 잠금 파일(`research/runs/*/FINAL.lock`)에서 전진 판정 10건을 읽어 표로 보여 줍니다(읽기 전용).
+[uv](https://docs.astral.sh/uv/getting-started/installation/)만 있으면 키움 계좌·DB·API 키 없이 돌아갑니다. 커밋된 사전등록 판정 잠금 파일(`research/runs/*/FINAL.lock`)에서 전진 판정 10건을 읽어 표로 보여 줍니다(읽기 전용).
 
 ```bash
 git clone https://github.com/younghwan91/scalp-it && cd scalp-it

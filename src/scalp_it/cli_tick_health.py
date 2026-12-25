@@ -365,6 +365,10 @@ def fetch_raw_sample(conn: Any, table: str, cutoff: datetime, where: str = "") -
 # --------------------------------------------------------------------- 순수 판정
 
 
+#: 이 비율 아래면 경고한다. 앱키 2개 정상일은 10:00 에 58종목 이상(11월 이후), 채움이 꺼진 8일은 대개 39~47.
+MIN_CODES_SHARE = 0.75
+
+
 def judge_collection(
     tick: TickStats, quote: QuoteStats, *, expected: int, minutes: int, market: bool
 ) -> Check:
@@ -386,9 +390,9 @@ def judge_collection(
     if tick.n_rows == 0 or quote.n_rows == 0:
         which = "ticks" if tick.n_rows == 0 else "quotes"
         return Check(name, Status.FAIL, f"{which} 만 0건 — 한쪽 구독 결손. {detail}")
-    if market and n_codes < max(1, expected // 2):
+    if market and n_codes < expected * MIN_CODES_SHARE:
         return Check(
-            name, Status.WARN, f"구독 종목 {n_codes} < 기대치 절반 — 일부 구독 실패? {detail}"
+            name, Status.WARN, f"구독 종목 {n_codes} < 기대치의 {MIN_CODES_SHARE:.0%} — 앱키 하나 실패·수집채움 꺼짐? {detail}"
         )
     return Check(name, Status.OK, detail)
 
@@ -656,11 +660,9 @@ def worst_status(checks: list[Check]) -> Status:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="틱·호가 실시간 수집 헬스체크 (읽기 전용)")
     p.add_argument("--minutes", type=int, default=15, help="검사 창(분, 기본 15)")
-    p.add_argument("--expected", type=int, default=38,
-                   help="기대 구독 종목 수(기본 38). 앱키 1개면 등록 100건 ÷ "
-                        "0B·0D 2종 = 정원 50 이고, 감지기 예비 12자리를 빼면 "
-                        "수집 채움이 38 까지 쓴다. 종전 기본값 80 은 앱키가 "
-                        "하나뿐인 이상 도달 불가라 매일 가짜 경고를 냈다")
+    p.add_argument("--expected", type=int, default=66,
+                   help="기대 구독 종목 수(기본 66 = 앱키 2개 × 정원 33). 정원은 키당 등록 "
+                        "100건 ÷ 0B·0D·1h 3종이다. 앱키나 type 수를 바꾸면 같이 바꾼다")
     p.add_argument("--dsn", default=None, help="생략 시 KR_QUANT_DB")
     p.add_argument(
         "--log-path", default="data/tick_health.log", help="리포트 append 로그 경로"

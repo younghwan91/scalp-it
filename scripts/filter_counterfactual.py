@@ -11,7 +11,8 @@
 같은 규칙을 **통과한** 신호(알림 JSON 레코드, rt_bp 있음)에도 똑같이 돌려 대조군으로
 둔다 — 실거래 결과가 아니라 같은 시뮬레이터로 비교해야 필터 효과만 남는다.
 
-한계(정직하게): 대장이탈 청산은 못 흉내 낸다(대장 상태 미기록). 체결은 신호 직후
+한계(정직하게): 대장이탈 청산은 못 흉내 낸다(대장 상태 미기록). 라이브의 본절탈출(30초 안에 1틱도
+못 뜨면 청산)도 넣지 않았다 — 라이브라면 본절에 끝났을 신호가 여기서는 뒤의 등락까지 받는다. 체결은 신호 직후
 첫 틱에 진입가로 즉시 체결로 본다(라이브 지연 0~1초 실측). 그러니 여기 숫자는
 "필터가 거른 신호의 결이 다른가"를 보는 용도지 손익 예측이 아니다.
 
@@ -50,7 +51,7 @@ COST_BP = 64.0            # pair_daily_summary 의 net64 와 같은 기준
 BUCKETS = [(0, 20), (20, 30), (30, 40), (40, 60), (60, 100), (100, float("inf"))]
 
 _NOTICE = re.compile(
-    r"\[(\d\d:\d\d:\d\d)\] 짝꿍 필터배제\((\w+)\)\s+\S+\((\d+)\)\s+→\s+\S+\((\d+)\)\s+진입 ([\d,]+)"
+    r"\[(\d\d:\d\d:\d\d)\] 짝꿍 필터배제\((\w+)\)\s+.+?\(([0-9A-Z]{6})\)\s+→\s+.+?\(([0-9A-Z]{6})\)\s+진입 ([\d,]+)"
 )
 _RT = re.compile(r"왕복충격 ([\d.]+)bp > ([\d.]+)bp")
 
@@ -82,12 +83,41 @@ def _parse_notice(text: str) -> tuple | None:
     return hms, reason, leader, follower, float(entry.replace(",", "")), rt
 
 
-def load_sessions(detect_log: str) -> list[list[tuple]]:
-    """배제 통지를 `pair_detect.log` 에서 세션 단위로 읽는다 — 통지엔 날짜가 없다.
+def load_dated(alerts: str, day_from: str, day_to: str) -> tuple[list[Signal], set[tuple]]:
+    """``pair_alerts.log`` 의 배제 통지 — ``day`` 가 적혀 있어 날짜를 추정하지 않는다.
+
+    → (기간 안의 신호, 날짜가 적힌 통지 전부의 키). 키는 :func:`load_sessions` 가 같은 통지를
+    ``pair_detect.log`` 에서 다시 세지 않게 뺄 때 쓴다.
+    """
+    out: list[Signal] = []
+    keys: set[tuple] = set()
+    for line in pathlib.Path(alerts).read_text(encoding="utf-8", errors="replace").splitlines():
+        if "필터배제" not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        day = rec.get("day")
+        p = _parse_notice(str(rec.get("notice") or ""))
+        if not day or not p:
+            continue
+        keys.add(p[:5])
+        if day_from <= day <= day_to:
+            hms, reason, leader, follower, entry, rt = p
+            out.append(Signal(day, hms, leader, follower, entry, reason, rt))
+    return out, keys
+
+
+def load_sessions(detect_log: str, dated: set[tuple] = frozenset()) -> list[list[tuple]]:
+    """``day`` 가 안 적힌 옛 배제 통지를 `pair_detect.log` 에서 세션 단위로 읽는다 — 통지엔 날짜가 없다.
 
     `# 시황 — 날짜` 머리말은 stdout(블록 버퍼)이고 통지는 stderr 라 파일 안에서
     순서가 섞여 날짜 표지로 못 쓴다. 대신 통지 시각이 거꾸로 가는 곳을 세션 경계로
     잡고, 각 세션의 날짜는 :func:`date_sessions` 가 틱 DB 와 대조해 정한다.
+
+    ``dated``(:func:`load_dated` 의 키)에 있는 통지는 건너뛴다. 다음 날 첫 통지가 전날 마지막
+    통지보다 늦으면 이틀이 한 세션으로 붙어 하루치가 엉뚱한 날의 틱에 얹혔다(11-18~25 세 번).
     """
     sessions: list[list[tuple]] = []
     cur: list[tuple] = []
@@ -96,7 +126,7 @@ def load_sessions(detect_log: str) -> list[list[tuple]]:
         if "필터배제" not in line:
             continue
         p = _parse_notice(line)
-        if not p:
+        if not p or p[:5] in dated:
             continue
         hms = p[0]
         if prev is not None and hms < prev:
@@ -288,8 +318,9 @@ def main(argv: list[str] | None = None) -> int:
     from scalp_it.intraday.store import connect
 
     conn = connect()
-    sessions = load_sessions(args.detect_log)
-    signals = (date_sessions(conn, sessions, args.day_from, args.day_to, {})
+    dated, keys = load_dated(args.alerts, args.day_from, args.day_to)
+    sessions = load_sessions(args.detect_log, keys)
+    signals = (date_sessions(conn, sessions, args.day_from, args.day_to, {}) + dated
                + load_passed(args.alerts, args.day_from, args.day_to))
     if not signals:
         print("신호 없음")
@@ -322,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
     n_days = sorted({s.day for s in signals})
     lines = [f"# 필터배제 반사실 — {args.day_from} ~ {args.day_to} ({len(n_days)}일)", "",
              ("> 배제된 신호를 그 종목 체결에 얹어 라이브 청산 근사(재난선 −2%·타임스탑 180s·"
-              "트레일 +3%/1.5%·[stop 변형만] 약손절 −0.5%)로 되돌린 값. 대장이탈은 흉내 못 냄. "
+              "트레일 +3%/1.5%·[stop 변형만] 약손절 −0.5%)로 되돌린 값. 대장이탈·본절탈출(30초·1틱)은 흉내 안 냄. "
               "진입은 신호 직후 첫 틱에 진입가 즉시 체결 가정. **손익 예측이 아니라 필터가 거른 "
               "신호의 결이 다른지 보는 용도.**"), "",
              (f"- 신호 {len(signals)}건 (배제 {sum(s.reason != 'passed' for s in signals)} / "

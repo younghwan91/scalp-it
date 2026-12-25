@@ -1,7 +1,7 @@
 """수집 건강 점검 — 하루 커버리지를 재고 불량일을 **자동으로** 목록에 올린다.
 
     ~/of80/.rlvenv/bin/python scripts/collect_health.py              # 어제까지 전부
-    ~/of80/.rlvenv/bin/python scripts/collect_health.py 2026-10-02   # 특정일
+    ~/of80/.rlvenv/bin/python scripts/collect_health.py 2026-10-02   # 특정일(오늘이면 지난 5평일도 함께)
 
 왜: 2026-09-28·09-29·10-02 의 분커버가 37~52% 로 떨어졌는데 **12일 뒤에야 알았다**. 사람이 안 보면
 아무도 안 본다. 매일 재서 기록하고, 문턱 아래면 `data/bad_days_auto.json` 에 **자동으로** 올려 캐시
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -28,11 +29,26 @@ ROOT = Path(__file__).resolve().parents[1]
 BAD = _bad_days.TRACKED   # 사람·승격 항목(git 추적) — 크론은 읽기만
 AUTO = _bad_days.AUTO     # 자동 등록분(추적 안 함)
 THRESHOLD = 0.90
+RECHECK_WEEKDAYS = 5
 TOTAL_MIN = 380            # 09:00~15:19 (마지막 분은 집계에서 흔히 비어 380 으로 센다)
 
 
+def market_traded(conn, day: str) -> bool:
+    """그날 장이 섰나 — 틱과 **다른 경로**(15:45 REST 분봉)로 본다. 한 행이라도 있으면 거래일이다."""
+    import pandas as pd
+
+    nxt = (pd.Timestamp(day) + pd.Timedelta(days=1)).date().isoformat()
+    cur = conn.cursor()
+    cur.execute("select 1 from minute_bars where ts >= %s and ts < %s limit 1", (day, nxt))
+    return cur.fetchone() is not None
+
+
 def coverage(conn, day: str) -> dict | None:
-    """→ {cover, minutes, codes, ticks, last_tick} 또는 거래가 아예 없으면 None."""
+    """→ {cover, minutes, codes, ticks, last_tick} 또는 거래가 아예 없으면 None.
+
+    틱이 0건이어도 장이 섰던 날이면 cover 0 이다. 예전엔 "휴장"으로 적어, 감지기가 하루 종일
+    재시작만 한 날(2026-10-28·11-10)이 불량일 목록에서 빠졌다.
+    """
     import pandas as pd
 
     nxt = (pd.Timestamp(day) + pd.Timedelta(days=1)).date().isoformat()
@@ -41,7 +57,9 @@ def coverage(conn, day: str) -> dict | None:
         "count(*) n, max(ts)::time t from ticks where ts >= %s and ts < %s",
         conn, params=(day, nxt)).iloc[0]
     if not int(r.n):
-        return None
+        if not market_traded(conn, day):
+            return None
+        return {"cover": 0.0, "minutes": 0, "codes": 0, "ticks": 0, "last_tick": None}
     return {"cover": round(min(1.0, int(r.m) / TOTAL_MIN), 3), "minutes": int(r.m),
             "codes": int(r.c), "ticks": int(r.n), "last_tick": str(r.t)}
 
@@ -54,6 +72,19 @@ def record(day: str, info: dict, *, why: str) -> bool:
     return _bad_days.record_auto(day, entry, tracked=BAD, auto=AUTO)
 
 
+def with_recent(days: list[str], today: str) -> list[str]:
+    """크론처럼 오늘 하루만 받으면 지난 평일 ``RECHECK_WEEKDAYS`` 개를 앞에 붙인다.
+
+    16:10 에 DB·호스트가 죽어 있던 날(10-27·11-09)은 아무도 다시 보지 않아 불량일 목록에서 빠졌다.
+    """
+    import pandas as pd
+
+    if days != [today]:
+        return days
+    back = pd.bdate_range(end=pd.Timestamp(today) - pd.Timedelta(days=1), periods=RECHECK_WEEKDAYS)
+    return [*(d.date().isoformat() for d in back), today]
+
+
 def main(days: list[str]) -> int:
     import pandas as pd
     import psycopg2
@@ -62,6 +93,7 @@ def main(days: list[str]) -> int:
     if not days:
         days = pd.read_sql("select distinct ts::date d from ticks order by d",
                            conn).d.astype(str).tolist()
+    days = with_recent(days, date.today().isoformat())
     added = []
     print(f"{'날짜':<12}{'종목':>5}{'틱':>11}{'분':>5}{'분커버':>8}  판정")
     for day in days:

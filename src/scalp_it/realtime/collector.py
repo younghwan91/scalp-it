@@ -627,6 +627,7 @@ class KiwoomRealtimeCollector:
         self.reconnects = 0
         # 장중 구독 추가(만쥬 §6)용 — grp_no → (소켓, 그 커넥션의 종목 목록).
         self._live_ws: dict[str, tuple[Any, list[str]]] = {}
+        self._handshaking: set[str] = set()   # LOGIN·REG 응답을 기다리는 커넥션(grp_no)
         self.added_codes: list[str] = []      # 장중에 붙인 종목(집계·복기용)
         self.rejected_codes: list[str] = []   # 못 붙인 종목(자리 없음·전송 실패·키움 REG 거절)
         self.removed_codes: list[str] = []    # 자리를 비우려 내린 종목
@@ -714,7 +715,11 @@ class KiwoomRealtimeCollector:
                 continue
             try:
                 async with ws:
-                    await self._login_and_reg(ws, grp_no, codes)
+                    self._handshaking.add(grp_no)
+                    try:
+                        await self._login_and_reg(ws, grp_no, codes)
+                    finally:
+                        self._handshaking.discard(grp_no)
                     backoff = _INITIAL_BACKOFF_S  # 성공적으로 붙었으면 백오프 리셋
                     # 장중 추가(만쥬 §6)를 보내려면 살아 있는 소켓이 필요하다.
                     self._live_ws[grp_no] = (ws, codes)
@@ -744,14 +749,21 @@ class KiwoomRealtimeCollector:
 
     @property
     def subscribed_codes(self) -> list[str]:
-        """지금 실제로 구독 중인 종목 — 장중에 붙고 떨어진 결과가 반영된 값이다.
+        """이 수집기가 등록한 종목 — 장중에 붙고 떨어진 결과가 반영된 값이다.
 
-        장전 목록(`_groups`)이 아니라 라이브 소켓의 등록 목록을 본다. 수집 슬롯
-        채우기가 "자리가 남았나"를 판단하는 근거다.
+        수집 슬롯 채우기가 "자리가 남았나"를, 듀얼키가 "저쪽에 이미 있나"를 판단하는 근거다.
+        **재연결 중에도 비우지 않는다** — 재연결 루프가 같은 목록을 그대로 다시 REG 하므로 자리는
+        계속 차 있다. 빈 목록을 주면 듀얼키가 같은 종목을 다른 키에 또 붙여, 복귀 뒤 틱이 두 번
+        들어온다(큰손 체결 수·매도 폭탄 합계가 부푼다).
         """
-        if not self._live_ws:
-            return []
-        return list(self._live_ws[min(self._live_ws)][1])
+        return list(self._subscription()[1])
+
+    def _subscription(self) -> tuple[str, list[str]]:
+        """장중에 붙이고 내리는 대상 — ``(grp_no, 종목 목록)``. 목록은 재연결 루프와 같은 객체다."""
+        if self._live_ws:
+            grp_no = min(self._live_ws)
+            return grp_no, self._live_ws[grp_no][1]
+        return "1", self._groups[0]
 
     @property
     def code_capacity(self) -> int:
@@ -828,8 +840,10 @@ class KiwoomRealtimeCollector:
         수집을 죽이지 않는다 — 자리를 못 비웠을 뿐이고, 그러면 다음 추가가 거절될
         뿐이다(거절은 이미 기록으로 남는다).
         """
-        if not self._live_ws or not codes:
+        if not codes:
             return []
+        if not self._live_ws:
+            return self._forget_codes(codes)
         grp_no = min(self._live_ws)
         ws, have = self._live_ws[grp_no]
         drop = [c for c in codes if c in have]
@@ -846,6 +860,23 @@ class KiwoomRealtimeCollector:
             have.remove(c)
         self.removed_codes.extend(drop)
         self._log(f"[conn{grp_no}] 장중 구독 해제 {len(drop)}종목: {', '.join(drop)}")
+        return drop
+
+    def _forget_codes(self, codes: Sequence[str]) -> list[str]:
+        """소켓이 없을 때의 해제 — 다음 REG 목록에서 빼면 끝난다(보낼 곳이 없다).
+
+        핸드셰이크 중이면 이미 옛 목록으로 REG 가 나갔을 수 있어 건드리지 않는다. 그때 목록에서만
+        빼면 키움에는 등록된 채 남아 정원 계산이 어긋난다 — 빈 목록을 돌려 다음 바퀴에 맡긴다.
+        """
+        if self._handshaking:
+            return []
+        grp_no, have = self._subscription()
+        drop = [c for c in dict.fromkeys(codes) if c in have]
+        for c in drop:
+            have.remove(c)
+        if drop:
+            self.removed_codes.extend(drop)
+            self._log(f"[conn{grp_no}] 재연결 대기 중 구독 해제 {len(drop)}종목: {', '.join(drop)}")
         return drop
 
     def _push_pending(self, grp_no: str, trnm: str, batch: Sequence[str]) -> tuple[str, list[str]]:

@@ -98,28 +98,28 @@ flowchart LR
 정본: `deploy/crontab.simnode`. 07:50 동기화(`pull-all --ci-gate` → `cron-install`)는 레포 밖 dotfiles가 한다
 (`deploy/crontab.simnode:1-3`). 모든 작업은 `~/git/scalp-it` 운영 체크아웃에서 돈다.
 
-| 시각 | 작업 | 명령(요지) | 출력 | 줄 |
-|---|---|---|---|---|
-| 08:30 | 전 거래일 아침 리포트 | `scalp-morning --date yesterday` | `data/morning/latest.md` | 41 |
-| 08:40 | DART 공시 최근 7일 갱신 | `scalp-dart --start <7일 전> --db data/dart.db` | `data/dart.db` | 32 |
-| 08:45 | 개장 전 점검(읽기 전용, FAIL이면 종료코드 1) | `scripts/preopen_check.sh` | `data/preopen_check.log` | 22 |
-| 08:55 | 짝꿍 감지기 + 틱·호가 수집(15:20까지 크래시 재시작) | `scripts/pair_detect_daily.sh` | `data/pair_detect.log`, `data/pair_*.log`, DB `ticks`·`quotes` | 24 |
-| 09:00–15:50, 10분마다 | 장중 DART 갱신(돌발 재료) | `scalp-dart --start <오늘>` | `data/dart.db` | 35 |
-| 09:10 · 10:00 | 틱 수집 헬스체크(최근 20분) | `scalp-tick-health --minutes 20` | `data/tick_health.log` | 11-12 |
-| 15:25 | 짝꿍 dry-run 일일 집계 | `python3 scripts/pair_daily_summary.py` | `data/pair_daily_summary.cron.log` | 47 |
-| 15:26 | 매매일지 | `scripts/pair_journal.py` | `data/journal/<날짜>.md` | 49 |
-| 15:27 | 필터 반사실 | `scripts/filter_counterfactual.py` | `data/filter_counterfactual_latest.md` | 56 |
-| 15:40 | 잔류 프로세스 정리 | `pkill -f '[s]calp-tick-collect'` 등 | — | 28 |
-| 15:45 | 당일 마감 리포트 | `scalp-morning --date today` | `data/morning/<날짜>.md` | 40 |
-| 15:45 | 분봉 수집 상위 1,400종목 | `.venv/bin/python -m scalp_it.cli_intraday --universe-top 1400 --pages 6` | DB `minute_bars` | 80 |
-| 16:00 | 틱 sanity(사전등록 28) | `scripts/tick_sanity.py --date today` | `data/tick_sanity_YYYYMMDD.md` | 16 |
-| 16:05 | 뉴스판단 반응매매 그림자(55) | `scripts/news_judge_shadow.py` | 그림자 리포트 | 55 |
-| 16:10 | 키움 테마 스냅샷 | `scalp-theme-snapshot --sleep 0.3` | DB `theme_groups`·`theme_members` | 13 |
-| 16:10 | 수집 건강 점검(분커버 90% 미만 자동 등록) | `~/of80/.rlvenv/bin/python scripts/collect_health.py` | `data/bad_days_auto.json` | 85 |
-| 16:20 | ETF 체결강도 리포트(81) | `scripts/etf_strength_81.py` | `data/etf81_report.md` | 60 |
-| 17:00 | 호랑이 그림자 전일 문턱(86) | `~/of80/.rlvenv/bin/python scripts/tiger_86/prevq.py` | `data/tiger86_prevq.json` | 72 |
-| 17:45 | 야간 job(짝꿍 스윕) | `deploy/research_run.sh uv run kqc nightly .` | `research/runs/pair-sweep-*`, `~/.kqc/nightly/` | 75 |
-| 18:30 | 필터배제 커버리지 | `scalp-coverage --min-rate 0.295 0.12` | `data/coverage.jsonl` | 50 |
+| 시각 | 작업 | 명령(요지) | 출력 |
+|---|---|---|---|
+| 08:30 | 전 거래일 아침 리포트 | `scalp-morning --date yesterday` | `data/morning/latest.md` |
+| 08:40 | DART 공시 최근 7일 갱신 | `scalp-dart --start <7일 전> --db data/dart.db` | `data/dart.db` |
+| 08:45 | 개장 전 점검(읽기 전용, FAIL이면 종료코드 1) | `scripts/preopen_check.sh` | `data/preopen_check.log` |
+| 08:55 | 짝꿍 감지기 + 틱·호가 수집(15:20까지 크래시 재시작) | `scripts/pair_detect_daily.sh` | `data/pair_detect.log`, `data/pair_*.log`, DB `ticks`·`quotes` |
+| 09:00–15:50, 10분마다 | 장중 DART 갱신(돌발 재료) | `scalp-dart --start <오늘>` | `data/dart.db` |
+| 09:10 · 10:00 | 틱 수집 헬스체크(최근 20분) | `scalp-tick-health --minutes 20` | `data/tick_health.log` |
+| 15:25 | 짝꿍 dry-run 일일 집계 | `python3 scripts/pair_daily_summary.py` | `data/pair_daily_summary.cron.log` |
+| 15:26 | 매매일지 | `scripts/pair_journal.py` | `data/journal/<날짜>.md` |
+| 15:27 | 필터 반사실 | `scripts/filter_counterfactual.py` | `data/filter_counterfactual_latest.md` |
+| 15:40 | 잔류 프로세스 정리 | `pkill -f '[s]calp-tick-collect'` 등 | — |
+| 15:45 | 당일 마감 리포트 | `scalp-morning --date today` | `data/morning/<날짜>.md` |
+| 15:45 | 분봉 수집 상위 1,400종목 | `.venv/bin/python -m scalp_it.cli_intraday --universe-top 1400 --pages 6` | DB `minute_bars` |
+| 16:00 | 틱 sanity(사전등록 28) | `scripts/tick_sanity.py --date today` | `data/tick_sanity_YYYYMMDD.md` |
+| 16:05 | 뉴스판단 반응매매 그림자(55) | `scripts/news_judge_shadow.py` | 그림자 리포트 |
+| 16:10 | 키움 테마 스냅샷 | `scalp-theme-snapshot --sleep 0.3` | DB `theme_groups`·`theme_members` |
+| 16:10 | 수집 건강 점검(분커버 90% 미만 자동 등록) | `~/of80/.rlvenv/bin/python scripts/collect_health.py` | `data/bad_days_auto.json` |
+| 16:20 | ETF 체결강도 리포트(81) | `scripts/etf_strength_81.py` | `data/etf81_report.md` |
+| 17:00 | 호랑이 그림자 전일 문턱(86) | `~/of80/.rlvenv/bin/python scripts/tiger_86/prevq.py` | `data/tiger86_prevq.json` |
+| 17:45 | 야간 job(짝꿍 스윕) | `deploy/research_run.sh uv run kqc nightly .` | `research/runs/pair-sweep-*`, `~/.kqc/nightly/` |
+| 18:30 | 필터배제 커버리지 | `scalp-coverage --min-rate 0.295 0.12` | `data/coverage.jsonl` |
 
 `scripts/db_guard.sh`는 split-brain을 만들므로 크론에 없다(`deploy/crontab.simnode:18`).
 시간대×역할 그림은 [`docs/process/daily-ops.html`](docs/process/daily-ops.html)(원본 `daily-ops.workflow.json`)에 있다.
@@ -255,7 +255,7 @@ SQLite 파일: `data/dart.db`(`disclosures`, `dart/store.py:22`), `data/news.db`
 
 | 패키지 | 핀 | 역할 |
 |---|---|---|
-| `krx-quant-core[db]` | `==0.9.0` (`pyproject.toml:24`) | 시장 규칙·주문 가드·체결 판정·킬스위치·`InstanceLock`·검증 통계·`kqc` CLI(`prereg lock`, `nightly`). 매핑 표는 [`docs/guide.md`](docs/guide.md#공통-코어-의존성-krx-quant-core) |
+| `krx-quant-core[db]` | `pyproject.toml` 에 정확 핀 | 시장 규칙·주문 가드·체결 판정·킬스위치·`InstanceLock`·검증 통계·`kqc` CLI(`prereg lock`, `nightly`). 매핑 표는 [`docs/guide.md`](docs/guide.md#공통-코어-의존성-krx-quant-core) |
 | `kiwoom-client` | `>=0.4.0` | 키움 REST 클라이언트 |
 | `krx-news-client` | `>=0.4.0` | OpenDART 스크레이퍼 |
 | `websockets` | `>=12.0` | WS 수집(지연 임포트, `collector.py:571-577`) |

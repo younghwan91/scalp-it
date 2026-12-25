@@ -62,6 +62,7 @@ def test_put_overwrites_same_key(tmp_path):
 def test_get_cached_handles_large_id_lists(tmp_path):
     """sqlite 변수 한도(999)를 넘는 조회도 나뉘어 처리돼야 한다."""
     conn = _conn(tmp_path)
+    conn.execute("pragma synchronous=off")   # 건마다 커밋한다 — 디스크 동기화 2,500번이면 1분을 넘긴다
     ids = [f"a{i}" for i in range(2500)]
     for article_id in ids:
         put_result(conn, article_id=article_id, model="m1", prompt_version="v1",

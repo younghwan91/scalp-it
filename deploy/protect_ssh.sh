@@ -36,17 +36,10 @@ IOWeight=10
 MemoryHigh=70%
 CONF
 
-# polkit: 이 사용자가 research.slice 안에서 systemd-run 을 쓸 수 있게(비번 없이)
-install -d /etc/polkit-1/rules.d
-cat > /etc/polkit-1/rules.d/50-research-slice.rules <<CONF
-polkit.addRule(function(action, subject) {
-    if (action.id == "org.freedesktop.systemd1.manage-units" &&
-        subject.user == "young" &&
-        action.lookup("unit") && action.lookup("unit").indexOf("research-") === 0) {
-        return polkit.Result.YES;
-    }
-});
-CONF
+# 예전 버전이 깔던 polkit 규칙을 걷어낸다. 유닛 이름이 research- 로 시작하면 비밀번호 없이
+# 시스템 유닛을 띄울 수 있었다 — systemd-run 의 시스템 유닛은 root 로 돌므로 사실상 무암호 root 다.
+# deploy/research_run.sh 는 systemd-run --user 만 쓰므로 필요 없다.
+rm -f /etc/polkit-1/rules.d/50-research-slice.rules
 
 systemctl daemon-reload
 systemctl restart ssh

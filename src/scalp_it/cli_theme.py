@@ -35,6 +35,10 @@ from .theme.store import (
 #: 스냅샷 날짜는 한국 거래일 기준이다. 서버 tz 가 무엇이든 KST 로 찍는다.
 _KST = ZoneInfo("Asia/Seoul")
 
+#: 재시도 뒤에도 못 받은 테마가 이 비율을 넘으면 저장하지 않는다. 한두 테마가 빠진 오늘 것은
+#: 어제 것보다 낫지만, 크게 잘린 것은 온전한 어제 것보다 나쁘다. 근거 있는 값은 아니고 안전선이다.
+MAX_FAILED_SHARE = 0.05
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="키움 테마 그룹·구성종목 일일 스냅샷 (ka90001/ka90002)")
@@ -49,6 +53,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true",
                         help="테마 목록만 받아 출력하고 구성종목 호출·DB 쓰기를 하지 않는다")
     return parser
+
+
+def _fetch_members(kiwoom: KiwoomClient, groups: list[dict], *,
+                   stex_tp: str) -> tuple[dict[str, list[dict]], list[str]]:
+    """테마별 구성종목 → ``(테마코드별 행, 실패한 테마코드)``.
+
+    전송 오류(``httpx.HTTPError``)도 그 테마만의 실패다. 어댑터는 API 오류만 ``KiwoomError`` 로
+    바꾸므로, 안 잡으면 502 하나가 남은 테마 전부를 날린다(cli_intraday 와 같은 처리).
+    """
+    got: dict[str, list[dict]] = {}
+    failed: list[str] = []
+    for i, g in enumerate(groups, 1):
+        code = g["theme_code"]
+        try:
+            got[code] = kiwoom.theme_members(code, stex_tp=stex_tp)
+        except (KiwoomError, httpx.HTTPError) as exc:
+            failed.append(code)
+            print(f"  [{i}/{len(groups)}] {code} {g['theme_name']}: 실패 — {exc}", file=sys.stderr)
+            continue
+        if i % 25 == 0 or i == len(groups):
+            print(f"  [{i}/{len(groups)}] 누적 종목 {sum(map(len, got.values())):,}행",
+                  file=sys.stderr)
+    return got, failed
 
 
 def main(
@@ -99,24 +126,23 @@ def main(
         return 1
 
     try:
+        # 다 받은 뒤에 쓴다. 감지기는 가장 최근 snapshot_date 를 통째로 쓰므로, 받으면서 쓰다
+        # 중간에 죽으면 잘린 스냅샷이 다음 장의 테마 전부가 된다.
+        members, failed = _fetch_members(kiwoom, groups, stex_tp=args.stex_tp)
+        if failed:
+            retry = [g for g in groups if g["theme_code"] in failed]
+            print(f"실패 {len(retry)}테마 재시도", file=sys.stderr)
+            again, failed = _fetch_members(kiwoom, retry, stex_tp=args.stex_tp)
+            members.update(again)
+        if len(failed) > len(groups) * MAX_FAILED_SHARE:
+            print(f"테마 {len(groups)}개 중 {len(failed)}개를 못 받았다 — 저장하지 않는다"
+                  "(직전 스냅샷이 최신으로 남는다).", file=sys.stderr)
+            return 1
+
         init_theme_tables(conn)
         upsert_theme_groups(conn, snapshot_date, groups)
-
-        total_members = 0
-        failed: list[str] = []
-        for i, g in enumerate(groups, 1):
-            code = g["theme_code"]
-            try:
-                members = kiwoom.theme_members(code, stex_tp=args.stex_tp)
-            except KiwoomError as exc:
-                failed.append(code)
-                print(f"  [{i}/{len(groups)}] {code} {g['theme_name']}: 실패 — {exc}",
-                      file=sys.stderr)
-                continue
-            n = upsert_theme_members(conn, snapshot_date, members)
-            total_members += n
-            if i % 25 == 0 or i == len(groups):
-                print(f"  [{i}/{len(groups)}] 누적 종목 {total_members:,}행", file=sys.stderr)
+        total_members = sum(upsert_theme_members(conn, snapshot_date, m)
+                            for m in members.values())
 
         elapsed = time.monotonic() - started
         print(
@@ -129,7 +155,7 @@ def main(
         if failed:
             print(f"실패 {len(failed)}테마: {','.join(failed)}", file=sys.stderr)
         print(total_members)
-        return 1 if failed and total_members == 0 else 0
+        return 1 if failed else 0
     finally:
         conn.close()
 

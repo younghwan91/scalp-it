@@ -4,6 +4,8 @@
 직전 초를 마감해 (1) 대기 주문 체결·취소, (2) 보유 청산, (3) 신호를 판정한다. 이벤트가 없는 초는 값이 그대로라
 리플레이의 전방채움과 같은 결과가 된다.
 
+2026-12-25 전의 로그는 불꺼짐 취소 뒤 재진입이 리플레이보다 빨랐다(취소 다음 초부터). 그 뒤 로그와 합쳐 세지 않는다.
+
 **주문 경로에는 닿지 않는다.** 결과는 sink 에 dict 한 줄씩(신호·주문·체결·취소·청산).
 """
 from __future__ import annotations
@@ -198,7 +200,8 @@ class TigerShadow:
                         p["peak"] = st.strength if p["peak"] != p["peak"] else max(p["peak"], st.strength)
                     if st.strength <= p["peak"] - SDROP or s >= p["j"] + CANCEL_SECS:
                         st.pending = None
-                        st.free = s + 1
+                        # 일찍 취소해도 취소 창이 끝날 때까지 쉰다 — 리플레이 engine.py 와 같다
+                        st.free = p["j"] + CANCEL_SECS + 1
                         self._emit(event="cancel", code=code, sec=s, price=P)
         # (2) 보유
         o = st.open

@@ -26,7 +26,7 @@ Live order placement has been halted since 2026-09-16; only the dry-run detector
 
 ## Try it now
 
-No Kiwoom account, DB, or API key needed. This reads the committed pre-registration lock files (`research/runs/*/FINAL.lock`) and prints the 10 forward verdicts (read-only).
+You only need [uv](https://docs.astral.sh/uv/getting-started/installation/); no Kiwoom account, DB, or API key. This reads the committed pre-registration lock files (`research/runs/*/FINAL.lock`) and prints the 10 forward verdicts (read-only).
 
 ```bash
 git clone https://github.com/younghwan91/scalp-it && cd scalp-it

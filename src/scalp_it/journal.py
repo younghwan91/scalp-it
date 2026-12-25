@@ -45,6 +45,7 @@ _EXIT_STORY = {
     "대장이탈": "대장이 상한가를 지키지 못해 **매수 이유가 사라졌다** → 손익 무관 전량 청산",
     "익절": "후속주 탄력이 목표에 닿아 수익 실현",
     "추세청산": "오버슈팅을 타다 고점에서 밀려 추세 종료로 판단 → 청산",
+    "본절탈출": "체결 뒤 정해진 시간 안에 한 틱도 못 떠서 슈팅이 없다고 보고 정리",
     "손절": "진입 직후 역행해 약손절선에서 잘라냄",
     "재난선": "재난 방지선까지 밀려 즉시 탈출",
     "시간청산": "보유 시간 안에 시세 분출이 나오지 않아 미련 없이 정리(만쥬 타임아웃 룰)",
@@ -142,7 +143,7 @@ def why_exited(close: dict[str, Any]) -> str:
 
 def _notice_entry(text: str) -> JournalEntry | None:
     """배제 통지 한 줄을 일지 항목으로. **왜 안 샀는지도 복기 대상이다.**"""
-    m = re.search(r"필터배제\(([^)]+)\)\s*(\S+)\((\d+)\)\s*→\s*(\S+)\((\d+)\)", text)
+    m = re.search(r"필터배제\(([^)]+)\)\s*(.+?)\(([0-9A-Z]{6})\)\s*→\s*(.+?)\(([0-9A-Z]{6})\)", text)
     if not m:
         return None
     kind, lead_name, lead, fol_name, fol = m.groups()
@@ -167,6 +168,10 @@ def build_entries(alerts: Iterable[dict[str, Any]],
     by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for c in closes:
         if c.get("event") not in (None, "close", "unfilled"):
+            continue
+        # 반대 체결가정의 그림자는 같은 (alert_ts, 종목)을 쓴다 — 넣으면 나중에 쓰인 쪽이 이겨
+        # 회계가 미체결인 건을 낙관 가정의 수익으로 적는다. 국면 차단 그림자는 짝이 없어 남긴다.
+        if c.get("shadow") and not c.get("blocked"):
             continue
         key = (str(c.get("alert_ts") or c.get("ts") or ""), str(c.get("follower") or ""))
         by_key[key] = c

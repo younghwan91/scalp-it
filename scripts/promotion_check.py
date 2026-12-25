@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -58,6 +59,32 @@ def _run(cmd: list[str]) -> tuple[int, str]:
         return 99, str(exc)
 
 
+def launcher_problems(sh: str) -> list[str]:
+    """런처 실행줄을 감지기의 인자 파서로 읽어 안전장치 미달을 돌려준다(빈 목록 = 통과).
+
+    파일 전체를 정규식으로 찾으면 **주석**의 "--qty 1"·"±3" 이 통과시킨다 — 실제로 그랬다.
+    """
+    sys.path.insert(0, str(ROOT / "src"))
+    from scalp_it.cli_pair_detect import build_parser
+
+    code = "\n".join(ln for ln in sh.splitlines() if not ln.lstrip().startswith("#"))
+    m = re.search(r"\bscalp-pair-detect((?:[^\n]*\\\n)+[^\n]*)", code)
+    if not m:
+        return ["실행줄을 못 찾았다"]
+    words = shlex.split(m.group(1).replace("\\\n", " "))
+    argv = words[:words.index(">>")] if ">>" in words else words
+    try:
+        a = build_parser().parse_args(argv)
+    except SystemExit:
+        return ["실행줄이 감지기 인자로 읽히지 않는다"]
+    ok = {"1주(--qty 1)": a.qty == 1,
+          "가격밴드 0<±≤3%": 0 < a.order_band_pct <= 0.03,
+          "종목당 주문 상한": 0 < a.max_orders_per_code <= 5,
+          "하루 주문 상한": 0 < a.max_orders_total <= 20,
+          "연속손절 킬 1~2회": 0 < a.max_consecutive_losses <= 2}
+    return [k for k, v in ok.items() if not v]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--study", required=True)
@@ -90,11 +117,10 @@ def main() -> int:
     has_doc = f"확정판({a.study})" in crit
     rows.append(("B10 기준 문서화", has_doc, "docs/TRADING_CRITERIA.md 에 '확정판(<study>)' 절 필요"))
 
-    # 11. 안전장치 — 실행줄에 1주·가격밴드·킬스위치가 붙어 있나
-    sh = (ROOT / "scripts" / "pair_detect_daily.sh").read_text(encoding="utf-8")
-    need = {"--qty 1": r"--qty\s+1\b", "가격밴드": r"--price-band|price_band|±3", "킬스위치": r"--max-consecutive-losses"}
-    missing = [k for k, pat in need.items() if not re.search(pat, sh)]
-    rows.append(("B11 안전장치", not missing, "누락: " + ", ".join(missing) if missing else "1주·가격밴드·킬스위치 확인"))
+    # 11. 안전장치 — 실행줄이 실제로 만드는 설정값을 본다
+    bad = launcher_problems((ROOT / "scripts" / "pair_detect_daily.sh").read_text(encoding="utf-8"))
+    rows.append(("B11 안전장치", not bad, "미달: " + ", ".join(bad) if bad
+                 else "1주·가격밴드·주문 상한·킬스위치 확인"))
 
     width = max(len(r[0]) for r in rows)
     print(f"# 승격 점검 — {a.study}\n")
@@ -107,7 +133,7 @@ def main() -> int:
         token.write_text(json.dumps({"checked_at": __import__("datetime").datetime.now().isoformat(),
                                      "study": a.study}, ensure_ascii=False), encoding="utf-8")
         print("\n판정: 승격 가능 — 11개 항목 전부 통과")
-        print(f"승격 토큰 생성: {token} (이 파일이 있어야 --rl-live 가 주문을 낸다)")
+        print(f"승격 토큰 생성: {token} (--rl-live 의 주문 경로는 아직 연결되지 않았다. --confirm-real 은 짝꿍 감지기 주문이다)")
     else:
         if token.exists():
             token.unlink()

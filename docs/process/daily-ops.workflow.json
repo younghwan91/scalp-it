@@ -10,7 +10,7 @@
       "url": "https://github.com/younghwan91/scalp-it.git",
       "provider": "github",
       "link_mode": "web",
-      "revision": "4752a6667d4265acb5a134bf199d3a33a8fd3ad7"
+      "revision": "d630e575de3787f974360a98b25b4b4e6bd17aa2"
     },
     "legend": {
       "entries": {
@@ -129,12 +129,12 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 22
+          "line": 25
         },
         {
           "path": "scripts/preopen_check.sh",
-          "line": 155,
-          "end_line": 171
+          "line": 165,
+          "end_line": 181
         }
       ]
     },
@@ -145,11 +145,10 @@
       "type": "security",
       "label": "15:40 잔류 정리",
       "sublabel": "pkill 감지기·수집기",
-      "tag": "결함: 자기 셸 종료",
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 25
+          "line": 31
         }
       ]
     },
@@ -160,11 +159,10 @@
       "type": "backend",
       "label": "17:45 kqc nightly",
       "sublabel": "research_run.sh · 짝꿍 스윕",
-      "tag": "결함: bus 실패 시 미실행",
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 72
+          "line": 78
         },
         {
           "path": "deploy/research_run.sh",
@@ -188,12 +186,12 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 24
+          "line": 27
         },
         {
           "path": "scripts/pair_detect_daily.sh",
-          "line": 22,
-          "end_line": 29
+          "line": 26,
+          "end_line": 33
         }
       ]
     },
@@ -207,8 +205,8 @@
       "sources": [
         {
           "path": "scripts/pair_detect_daily.sh",
-          "line": 207,
-          "end_line": 236
+          "line": 210,
+          "end_line": 240
         }
       ]
     },
@@ -222,16 +220,16 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 29
+          "line": 35
         },
         {
           "path": "deploy/crontab.simnode",
-          "line": 32
+          "line": 38
         },
         {
           "path": "src/scalp_it/cli_pair_detect.py",
-          "line": 1069,
-          "end_line": 1075
+          "line": 1097,
+          "end_line": 1101
         }
       ]
     },
@@ -242,16 +240,15 @@
       "type": "backend",
       "label": "15:45 분봉 수집",
       "sublabel": "약 2,550종목",
-      "tag": "결함: 502 한 번에 중단",
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 77
+          "line": 83
         },
         {
           "path": "src/scalp_it/cli_intraday.py",
-          "line": 104,
-          "end_line": 117
+          "line": 120,
+          "end_line": 135
         }
       ]
     },
@@ -265,7 +262,7 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 13
+          "line": 16
         }
       ]
     },
@@ -276,16 +273,15 @@
       "type": "backend",
       "label": "08:30 아침 리포트",
       "sublabel": "--date yesterday",
-      "tag": "결함: 월요일=일요일",
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 38
+          "line": 44
         },
         {
           "path": "src/scalp_it/morning_report.py",
-          "line": 124,
-          "end_line": 132
+          "line": 123,
+          "end_line": 131
         }
       ]
     },
@@ -299,8 +295,8 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 11,
-          "end_line": 12
+          "line": 14,
+          "end_line": 15
         }
       ]
     },
@@ -314,12 +310,12 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 44,
-          "end_line": 46
+          "line": 50,
+          "end_line": 52
         },
         {
           "path": "deploy/crontab.simnode",
-          "line": 53
+          "line": 59
         }
       ]
     },
@@ -333,11 +329,11 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 16
+          "line": 19
         },
         {
           "path": "deploy/crontab.simnode",
-          "line": 82
+          "line": 88
         }
       ]
     },
@@ -351,7 +347,7 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 47
+          "line": 53
         }
       ]
     },
@@ -365,11 +361,11 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 52
+          "line": 58
         },
         {
           "path": "deploy/crontab.simnode",
-          "line": 57
+          "line": 63
         }
       ]
     },
@@ -383,11 +379,11 @@
       "sources": [
         {
           "path": "deploy/crontab.simnode",
-          "line": 69
+          "line": 75
         },
         {
           "path": "src/scalp_it/cli_pair_detect.py",
-          "line": 2034
+          "line": 2109
         }
       ]
     },
@@ -401,8 +397,8 @@
       "sources": [
         {
           "path": "scripts/preopen_check.sh",
-          "line": 128,
-          "end_line": 152
+          "line": 142,
+          "end_line": 162
         }
       ]
     }
@@ -459,7 +455,7 @@
   "cards": [
     {
       "dot": "rose",
-      "title": "찾은 결함 (그림은 4752a66 기준 · 같은 PR 에서 수정)",
+      "title": "고친 결함 (모두 수정 완료)",
       "items": [
         "15:40 정리: 크론 sh -c 명령줄에 패턴이 들어 있어 첫 pkill 이 자기 셸을 죽인다(재현 rc=143). 나머지 두 pkill 은 한 번도 안 돌았다",
         "15:45 분봉: httpx 502·연결 오류는 KiwoomError 가 아니라 잡히지 않는다. 11-06 1,921/2,557 에서 통째로 멈췄다",

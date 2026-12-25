@@ -70,7 +70,7 @@ class _OldShadow(TigerShadow):
                         p["peak"] = st.strength if p["peak"] != p["peak"] else max(p["peak"], st.strength)
                     if st.strength <= p["peak"] - TS.SDROP or s >= p["j"] + TS.CANCEL_SECS:
                         st.pending = None
-                        st.free = s + 1
+                        st.free = p["j"] + TS.CANCEL_SECS + 1   # 2026-12-25 엔진에 맞춘 규칙 변경만 반영
                         self._emit(event="cancel", code=code, sec=s, price=P)
         o = st.open
         if o is not None and s > o["e"]:

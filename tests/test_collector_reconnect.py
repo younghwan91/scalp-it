@@ -4,7 +4,13 @@
 늘어 최대 30초, 핸드셰이크 기본 타임아웃 10초라 연속 실패 한 번에 40초를 잃었다. 결과로 2~7분
 공백이 85~90개 생겨 분커버가 37~52% 로 떨어졌다(정상일은 96~97%).
 """
+import asyncio
 import inspect
+import json
+import sys
+import types
+
+import pytest
 
 from scalp_it.realtime.collector import KiwoomRealtimeCollector as C
 
@@ -14,11 +20,17 @@ def test_backoff_cap_is_short_enough_for_a_market_feed():
     assert cap <= 5.0, f"백오프 상한 {cap}s — 시세 피드에 너무 길다(그만큼이 결측이다)"
 
 
-def test_handshake_timeout_is_explicit_and_short():
+def test_handshake_timeout_is_explicit_and_short(monkeypatch):
     """기본 10초를 그대로 쓰면 죽은 엔드포인트에 매번 10초를 버린다."""
-    src = inspect.getsource(C._connect)
-    assert "open_timeout" in src, "핸드셰이크 타임아웃을 명시하지 않았다"
-    assert "ping_interval=None" in src, "키움 WS 는 자체 PING 을 쓴다 — 라이브러리 핑을 켜면 안 된다"
+    got = {}
+
+    async def connect(_url, **kw):
+        got.update(kw)
+
+    monkeypatch.setattr("websockets.connect", connect)
+    asyncio.run(C("tok", ["005930"], store=False)._connect())
+    assert 0 < got["open_timeout"] <= 5
+    assert got["ping_interval"] is None, "키움 WS 는 자체 PING 을 쓴다 — 라이브러리 핑을 켜면 안 된다"
 
 
 def test_backoff_still_grows_so_a_dead_endpoint_is_not_hammered():
@@ -30,11 +42,6 @@ def test_backoff_still_grows_so_a_dead_endpoint_is_not_hammered():
 # 2026-10-02 로그: `REG 실패: {'trnm': 'PING'}`. LOGIN·REG 응답을 recv() 한 번으로 받는데
 # 그 사이 키움 PING 이 오면 응답으로 오인해 실패 처리하고, 끊고 재연결하고 다시 REG 한다.
 # 재연결마다 REG 를 하니 이 오인이 끊김을 증폭시킨다(그날 끊김 185회, 분커버 52%).
-import asyncio
-import json
-
-import pytest
-
 
 class FakeWS:
     def __init__(self, frames):
@@ -91,8 +98,6 @@ def test_login_failure_is_still_a_failure():
 # ── DB 접속 타임아웃 (audit A-06·P2) ─────────────────────────────────────────
 # 수집기는 접속·재접속·insert 를 이벤트 루프에서 동기로 부른다. libpq 기본값(타임아웃 없음)이면
 # 호스트 불통 때 connect 가 ~127초, 반쯤 열린 소켓 위 insert 는 수 분 동안 루프를 막는다.
-import sys
-import types
 
 
 class _FakePsycopg2:
